@@ -880,24 +880,17 @@ class AutopilotDashboard {
   }
 
   async checkAndReclaimChannels(forceFullScan = false) {
-    // 余额为 0、且从未跑过推理、且没有记录卡单通道时，自动循环无需白白扫描全网通道（按 c 可随时手动强制扫）
-    const hasActivity =
-      this.chain.freeFlop > 0 ||
-      this.state.knownStuckChannels.length > 0 ||
-      this.state.stats.inferFailed > 0 ||
-      this.state.stats.inferSettled > 0;
-    if (!forceFullScan && !hasActivity) return;
-
-    const needFull = forceFullScan || Date.now() - this.lastReclaimCheckAt > RECLAIM_SCAN_INTERVAL_MS;
+    // 自动循环只做 O(1) 精确检查已记录的 knownStuckChannels（毫秒级，绝不自动扫全网数万条历史通道卡住流程）
+    // 只有用户手动按 c 时才触发全网分页扫描（forceFullScan = true）
+    const needFull = forceFullScan;
     if (!needFull && this.state.knownStuckChannels.length === 0) return;
 
     if (needFull) {
-      // 提前记录本次扫描时间，避免 RPC 抖动时每轮 50 秒领水都重复撞 RPC
       this.lastReclaimCheckAt = Date.now();
     }
 
     this.stage = "检查卡单退款 (RECLAIM)";
-    this.stageDetail = needFull ? "扫描本钱包所有 Open 通道..." : "检查已记录的待观察通道...";
+    this.stageDetail = needFull ? "手动全量扫描本钱包所有 Open 通道..." : `检查已记录的 ${this.state.knownStuckChannels.length} 条待观察通道...`;
     this.busyAction = true;
     this.render();
 
