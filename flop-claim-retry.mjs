@@ -374,6 +374,20 @@ async function main() {
       continue;
     }
 
+    // 情况 C1：预检 /limits 遇到 502/503 临时网关抖动（尚未发送任何 claim）-> 按 ~60s 重试，不必傻等 20 分钟
+    if (
+      code === "FAUCET_UNAVAILABLE" &&
+      /failed before any claim was sent|nothing was sent to the faucet/i.test(rawMsg)
+    ) {
+      const m = rawMsg.match(/retry after\s+(\d+)\s*s/i);
+      const parsedSec = m ? Number(m[1]) : 0;
+      const waitSec = Math.max(60, retryAfterSec, Number.isFinite(parsedSec) ? parsedSec : 0) + randomJitter(5, 15);
+      log(`⏳ 水龙头 /limits 临时网关抖动（未发单），等待 ${formatDuration(waitSec)} 后重试...`);
+      if (errObj?.message) log(`详情：${errObj.message}`);
+      await sleep(waitSec);
+      continue;
+    }
+
     // 情况 C2：403 agent_spend_missing -> 上次领水后尚未完成 >= 0.5 FLOP 的已结算推理，不能靠死等领水解决
     if (reason === "agent_spend_missing" || /agent_spend_missing/i.test(rawMsg)) {
       log("❌ 尚未满足补领条件（agent_spend_missing）：自上次领水后，需要先完成至少 0.5 FLOP 的已结算推理消费才能再领 10 FLOP。");

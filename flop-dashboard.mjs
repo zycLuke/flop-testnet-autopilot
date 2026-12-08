@@ -1149,6 +1149,24 @@ class AutopilotDashboard {
       return;
     }
 
+    // 3b. 预检 /limits 阶段遇到 502/503/504 等临时网关抖动（nothing was sent to the faucet）-> 不必傻等 20 分钟，按约 60s 重试
+    if (
+      code === "FAUCET_UNAVAILABLE" &&
+      /failed before any claim was sent|nothing was sent to the faucet/i.test(rawMsg)
+    ) {
+      const m = rawMsg.match(/retry after\s+(\d+)\s*s/i);
+      const parsedSec = m ? Number(m[1]) : 0;
+      const w = Math.max(60, retryAfterSec, Number.isFinite(parsedSec) ? parsedSec : 0) + randomJitter(5, 15);
+      this.addLog("warn", `水龙头 /limits 临时网关抖动（未发单），等待 ${formatClock(w * 1000)} 后重试`, {
+        event: "faucet_limits_transient",
+        code,
+        waitSec: w,
+        message: (errObj?.message || rawMsg).slice(0, 400),
+      });
+      await this.waitSeconds(w, "水龙头 /limits 临时 502/503 抖动，约 1 分钟后重试");
+      return;
+    }
+
     // 4. 钱包或 IP 24h 冷却
     if (reason === "agent_daily_cap" || reason === "ip_cooldown" || /ip_cooldown/i.test(rawMsg)) {
       const nextEligibleMs = errObj?.next_eligible_at ? Date.parse(errObj.next_eligible_at) : NaN;
