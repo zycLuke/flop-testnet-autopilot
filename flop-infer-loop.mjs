@@ -236,14 +236,22 @@ async function queryChainStatus(rpcUrl, rpcTimeout, address) {
 
     let voucherAtoms = 0n;
     try {
-      const raw = await api.query.holder.balancesOnHold(agentInstrumentId, address);
-      if (raw && typeof raw.toBigInt === "function") {
-        voucherAtoms = raw.toBigInt();
-      } else if (raw && raw.toString()) {
-        voucherAtoms = BigInt(raw.toString().replace(/,/g, "") || "0");
+      const assetAcc = await api.query.assets.account(agentInstrumentId, address);
+      if (assetAcc && assetAcc.isSome) {
+        voucherAtoms += assetAcc.unwrap().balance.toBigInt();
       }
     } catch {
-      voucherAtoms = 0n;
+      // ignore
+    }
+    try {
+      const rawHold = await api.query.holder.balancesOnHold(agentInstrumentId, address);
+      if (rawHold && typeof rawHold.toBigInt === "function") {
+        voucherAtoms += rawHold.toBigInt();
+      } else if (rawHold && rawHold.toString()) {
+        voucherAtoms += BigInt(rawHold.toString().replace(/,/g, "") || "0");
+      }
+    } catch {
+      // ignore
     }
 
     let probeFeeAtoms = null;
