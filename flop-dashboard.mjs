@@ -678,13 +678,21 @@ class AutopilotDashboard {
   }
 
   leaveScreen() {
-    if (this.renderTimer) clearInterval(this.renderTimer);
+    if (this.renderTimer) {
+      clearInterval(this.renderTimer);
+      this.renderTimer = null;
+    }
     if (process.stdin.isTTY && process.stdin.isRaw) {
       try {
         process.stdin.setRawMode(false);
       } catch {
         // ignore
       }
+    }
+    try {
+      process.stdin.pause();
+    } catch {
+      // ignore
     }
     if (this.altScreenActive) {
       process.stdout.write("\x1b[?25h\x1b[?1049l");
@@ -1548,6 +1556,7 @@ async function main() {
   });
 
   await app.start();
+  process.exit(0);
 }
 
 main().catch((err) => {
