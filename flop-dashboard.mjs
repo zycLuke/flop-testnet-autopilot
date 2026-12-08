@@ -686,7 +686,7 @@ class AutopilotDashboard {
 
   render() {
     if (!this.altScreenActive && !this.opts.snapshot) return;
-    const cols = Math.max(76, Math.min(process.stdout.columns || 110, 140));
+    const cols = Math.max(76, Math.min((process.stdout.columns || 110) - 1, 140));
     const rows = Math.max(24, process.stdout.rows || 32);
     const now = Date.now();
     const uptime = formatClock(now - this.startedAt);
