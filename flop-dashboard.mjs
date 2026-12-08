@@ -80,6 +80,7 @@ function charDisplayWidth(cp) {
     (cp >= 0xff00 && cp <= 0xff60) ||
     (cp >= 0xffe0 && cp <= 0xffe6) ||
     (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x2300 && cp <= 0x23ff) ||
     (cp >= 0x2600 && cp <= 0x27bf)
   ) {
     return 2;
