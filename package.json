@@ -1,0 +1,9 @@
+{
+  "name": "flop-testnet-local-tools",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@flop-labs/sdk": "^0.16.0"
+  }
+}
