@@ -912,7 +912,8 @@ class AutopilotDashboard {
       const openList = [];
       if (needFull) {
         let startKey;
-        while (true) {
+        let scanned = 0;
+        while (!this.quitting) {
           const page = await api.query.computeChannel.channels.entriesPaged({
             args: [],
             pageSize: 250,
@@ -920,13 +921,17 @@ class AutopilotDashboard {
           });
           if (!page.length) break;
           for (const [k, raw] of page) {
+            scanned += 1;
             const cid = k.args[0].toHex().toLowerCase();
             const ch = parseChannelValue(cid, raw);
             if (ch && ch.agent === this.ks.address && ch.state === "Open") openList.push(ch);
           }
+          this.stageDetail = `扫描 Open 通道中（已扫 ${scanned} 条，找到 ${openList.length} 条）...`;
+          this.render();
           if (page.length < 250) break;
           startKey = page[page.length - 1][0].toHex();
         }
+        if (this.quitting) return;
       } else {
         const stillOpen = [];
         for (const cid of this.state.knownStuckChannels) {
