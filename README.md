@@ -73,31 +73,33 @@ caffeinate -i node ./flop-dashboard.mjs --keystore ./wallet.json
 ### 可选启动参数
 ```bash
 node ./flop-dashboard.mjs --keystore ./wallet.json \
-  --model qwen/qwen3-8b \
+  --model auto \
   --min-free 1.2 \
   --starter-max-fee 0.05 \
   --reclaim-max-fee 2.0 \
   --rpc wss://testnet.flop.network
 ```
+> `--model auto`（默认）会依次检查 `qwen/qwen3-8b → 4b → 1.7b → 14b`，自动挑选最低托管且可用的在线矿工。
 
 ---
 
 ## 全自动每日闭环逻辑
 
 1. **自动领水**：
-   - `503 faucet_busy`（水龙头队列满）：按服务端 `retry_after_seconds`（保底 45 秒 + 5~15 秒随机抖动）重试；
+   - `503 faucet_busy`（水龙头队列满）或 `/limits` 临时 `502/503` 网关抖动：按服务端建议（保底 45~60 秒 + 随机抖动）重试；
    - `FAUCET_OUTCOME_UNKNOWN` / `indexer unavailable` / 未 `finalized`：严格保留并复用原 `--nonce` 对账，不换新签名；
    - `429` / `daily_cap` / `FAUCET_NOT_OPEN`：至少等待 20 分钟；
-   - 成功后自动记录 24 小时冷却时间。
+   - 成功后或收到 `ip_cooldown` / `agent_daily_cap` 时自动切入精确的 24 小时冷却倒计时。
 2. **首笔 `1 FLOP` 破冰保护**：
    - 检测到余额在 `0.9 ~ 1.35 FLOP` 时自动开启首笔保护：仅当链上实时基准 Gas `<= 0.05 FLOP` 且矿工 `waiting=0` 时，才花 `0.8 FLOP` 跑 1 笔（留 `~0.2 FLOP` 付 gas，同时满足 `>= 0.5 FLOP` 的 10 FLOP 补领门槛）。
 3. **每日 `10 FLOP` 循环刷 Voucher**：
    - 24 小时冷却结束后自动再领 `10 FLOP`，拆成每笔 `1 FLOP` 连续自动刷 8~9 笔（分散单矿工卡单风险），直到余额降至 `1.2 FLOP` 安全底线自动停手。
    - 推理子进程硬超时设为 **22 分钟**（长于通道 `1200 秒 = 20 分钟` 寿命，不误杀慢单），失败矿工自动冷却 45 分钟。
 4. **卡单超时自动退款**：
+   - 自动循环只对失败推理记录下来的通道 ID 做 O(1) 毫秒级检查（不阻塞刷单），按 `c` 可随时触发全网通道扫描；
    - 仅对已过 `openedAt + sla.maxDuration` 的 `Open` 通道调用 `computeChannel.timeout`（绝不误调 `finalize`）；
    - 提交前实时查 `paymentInfo` 手续费报价，只要 `gas >= 可用余额`、`gas > 上限保护` 或 `gas >= 托管额` 一律自动拦截；
-   - 24h 冷却期间每 10 分钟自动巡检一次卡单通道。
+   - 实时从链上 `assets.account` 读取并展示最新的 Agent Voucher 余额。
 
 ---
 
