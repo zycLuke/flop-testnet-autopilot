@@ -25,7 +25,8 @@ const NETWORK = "testnet";
 const TESTNET_GENESIS = FLOP_NETWORK_PROFILES.testnet.expectedGenesisHash;
 const DEFAULT_RPC = FLOP_NETWORK_PROFILES.testnet.rpc; // wss://testnet.flop.network
 const DEFAULT_PICKER_BASE = "https://live.138-201-203-184.sslip.io";
-const DEFAULT_MODEL = "qwen/qwen3-8b";
+const DEFAULT_MODEL = "auto"; // 自动在 8b / 4b / 1.7b / 14b 中挑最低托管且空闲的在线矿工
+const AUTO_MODELS = ["qwen/qwen3-8b", "qwen/qwen3-4b", "qwen/qwen3-1.7b", "qwen/qwen3-14b"];
 const DEFAULT_AGENT_VOUCHER_INSTRUMENT =
   "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee";
 
@@ -277,36 +278,52 @@ async function queryChainStatus(rpcUrl, rpcTimeout, address) {
   }
 }
 
-async function pickReadyMiner(pickerBase, model, maxFlop, cooldownMap, { requireIdle = false } = {}) {
-  const url = `${pickerBase}/pick?model=${encodeURIComponent(model)}&flop=${encodeURIComponent(String(maxFlop))}`;
-  // 最多尝试 5 次以避开冷却中或排队中的矿工
-  for (let i = 0; i < 5; i++) {
-    const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
-    if (!res.ok) {
-      throw new Error(`矿工目录返回 HTTP ${res.status}`);
+async function pickReadyMiner(pickerBase, model, maxFlop, cooldownMap, { requireIdle = false, maxAcceptableEscrow = 1.0 } = {}) {
+  const candidates = !model || model === "auto" ? AUTO_MODELS : [model];
+  let bestFallback = null;
+
+  for (const m of candidates) {
+    const url = `${pickerBase}/pick?model=${encodeURIComponent(m)}&flop=${encodeURIComponent(String(maxFlop))}`;
+    for (let i = 0; i < (candidates.length > 1 ? 2 : 5); i++) {
+      let res;
+      try {
+        res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      } catch {
+        break;
+      }
+      if (!res.ok) break;
+      const data = await res.json().catch(() => null);
+      if (!data?.miner || !data?.endpoint) break;
+      if (!/^https:\/\/[a-zA-Z0-9.-]+/.test(String(data.endpoint))) break;
+
+      const coolUntil = cooldownMap.get(data.miner) || 0;
+      if (coolUntil > Date.now()) {
+        const remainMin = Math.ceil((coolUntil - Date.now()) / 60000);
+        log(`选到的矿工 ${data.miner.slice(0, 10)}... 正在冷却中（剩余约 ${remainMin} 分钟），重抽...`);
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+      if (requireIdle && typeof data.waiting === "number" && data.waiting > 0) {
+        log(`首笔保护：矿工 ${data.miner.slice(0, 10)}... 当前有 ${data.waiting} 人排队，重抽空闲矿工...`);
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+
+      const minEscrow = Number(data.min_escrow_flop || 0);
+      if (!Number.isFinite(minEscrow) || minEscrow <= maxFlop) {
+        return data;
+      }
+      if (minEscrow <= maxAcceptableEscrow) {
+        if (!bestFallback || minEscrow < Number(bestFallback.min_escrow_flop || Infinity)) {
+          bestFallback = data;
+        }
+      }
+      break;
     }
-    const data = await res.json();
-    if (!data?.miner || !data?.endpoint) {
-      throw new Error(`矿工目录返回缺少 miner 或 endpoint：${JSON.stringify(data)}`);
-    }
-    if (!/^https:\/\/[a-zA-Z0-9.-]+/.test(String(data.endpoint))) {
-      throw new Error(`矿工 endpoint 非合法 HTTPS 地址：${data.endpoint}`);
-    }
-    const coolUntil = cooldownMap.get(data.miner) || 0;
-    if (coolUntil > Date.now()) {
-      const remainMin = Math.ceil((coolUntil - Date.now()) / 60000);
-      log(`选到的矿工 ${data.miner.slice(0, 10)}... 正在冷却中（剩余约 ${remainMin} 分钟），尝试重新抽取...`);
-      await new Promise((r) => setTimeout(r, 1500));
-      continue;
-    }
-    if (requireIdle && typeof data.waiting === "number" && data.waiting > 0) {
-      log(`首笔保护：选到的矿工 ${data.miner.slice(0, 10)}... 当前有 ${data.waiting} 人排队（waiting>0），重抽空闲矿工...`);
-      await new Promise((r) => setTimeout(r, 1500));
-      continue;
-    }
-    return data;
   }
-  throw new Error(requireIdle ? "连续 5 次未抽到 waiting=0 的空闲矿工，稍后再试。" : "连续抽取到的矿工都在冷却中，稍后再试。");
+
+  if (bestFallback) return bestFallback;
+  throw new Error(requireIdle ? "暂未抽到 waiting=0 的低托管空闲矿工，稍后再试。" : `所有候选模型最低托管均超过上限(${maxAcceptableEscrow} FLOP)或冷却中。`);
 }
 
 function runSessionOnce({ keystorePath, password, rpc, rpcTimeout, miner, endpoint, model, maxFlop, maxDuration, maxTokens, prompt }) {
@@ -469,9 +486,16 @@ async function main() {
       continue;
     }
 
+    const maxSafeSpend = starterProtect
+      ? Math.min(1.0, Math.max(0.8, cur.freeFlop - 0.15))
+      : Math.min(4.0, Math.max(1.0, cur.freeFlop - opts.minFree - 0.15));
+
     let picked;
     try {
-      picked = await pickReadyMiner(opts.pickerBase, opts.model, plan.spend, cooldownMap, { requireIdle: starterProtect });
+      picked = await pickReadyMiner(opts.pickerBase, opts.model, plan.spend, cooldownMap, {
+        requireIdle: starterProtect,
+        maxAcceptableEscrow: maxSafeSpend,
+      });
     } catch (err) {
       log(`⚠️ 抽取在线矿工失败：${err.message}，60 秒后重试...`);
       await sleep(60);
@@ -481,10 +505,10 @@ async function main() {
     const minEscrow = Number(picked.min_escrow_flop || 0);
     let actualSpend = plan.spend;
     if (Number.isFinite(minEscrow) && minEscrow > actualSpend) {
-      if (cur.freeFlop >= minEscrow + 0.15 && minEscrow <= 1.0) {
+      if (minEscrow <= maxSafeSpend) {
         actualSpend = minEscrow;
       } else {
-        log(`⚠️ 当前矿工要求最低托管 ${minEscrow} FLOP，大于计划值 ${actualSpend} FLOP（或余额不足以留足 gas），跳过并等 60 秒后重抽...`);
+        log(`⚠️ 当前矿工要求最低托管 ${minEscrow} FLOP，大于安全上限 ${maxSafeSpend.toFixed(2)} FLOP，跳过并等 60 秒后重抽...`);
         await sleep(60);
         continue;
       }

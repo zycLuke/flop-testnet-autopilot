@@ -27,7 +27,8 @@ const TESTNET_GENESIS = FLOP_NETWORK_PROFILES.testnet.expectedGenesisHash;
 const DEFAULT_RPC = FLOP_NETWORK_PROFILES.testnet.rpc; // wss://testnet.flop.network
 const FAUCET_ENDPOINT = FLOP_NETWORK_PROFILES.testnet.faucet; // https://faucet.flop.network
 const DEFAULT_PICKER_BASE = "https://live.138-201-203-184.sslip.io";
-const DEFAULT_MODEL = "qwen/qwen3-8b";
+const DEFAULT_MODEL = "auto"; // 自动在 8b / 4b / 1.7b / 14b 中挑最低托管且空闲的在线矿工
+const AUTO_MODELS = ["qwen/qwen3-8b", "qwen/qwen3-4b", "qwen/qwen3-1.7b", "qwen/qwen3-14b"];
 const DEFAULT_AGENT_VOUCHER_INSTRUMENT =
   "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee";
 
@@ -478,28 +479,51 @@ async function queryChainStatus(rpcUrl, rpcTimeout, address) {
   }
 }
 
-async function pickReadyMiner(pickerBase, model, maxFlop, cooldownMap, { requireIdle = false } = {}) {
-  const url = `${pickerBase}/pick?model=${encodeURIComponent(model)}&flop=${encodeURIComponent(String(maxFlop))}`;
-  for (let i = 0; i < 5; i++) {
-    const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
-    if (!res.ok) throw new Error(`矿工目录返回 HTTP ${res.status}`);
-    const data = await res.json();
-    if (!data?.miner || !data?.endpoint) throw new Error("矿工目录缺少 miner 或 endpoint");
-    if (!/^https:\/\/[a-zA-Z0-9.-]+/.test(String(data.endpoint))) {
-      throw new Error(`非法矿工 endpoint: ${data.endpoint}`);
+async function pickReadyMiner(pickerBase, model, maxFlop, cooldownMap, { requireIdle = false, maxAcceptableEscrow = 1.0 } = {}) {
+  const candidates = !model || model === "auto" ? AUTO_MODELS : [model];
+  let bestFallback = null;
+
+  for (const m of candidates) {
+    const url = `${pickerBase}/pick?model=${encodeURIComponent(m)}&flop=${encodeURIComponent(String(maxFlop))}`;
+    for (let i = 0; i < (candidates.length > 1 ? 2 : 5); i++) {
+      let res;
+      try {
+        res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      } catch {
+        break;
+      }
+      if (!res.ok) break;
+      const data = await res.json().catch(() => null);
+      if (!data?.miner || !data?.endpoint) break;
+      if (!/^https:\/\/[a-zA-Z0-9.-]+/.test(String(data.endpoint))) break;
+
+      const coolUntil = cooldownMap.get(data.miner) || 0;
+      if (coolUntil > Date.now()) {
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+      if (requireIdle && typeof data.waiting === "number" && data.waiting > 0) {
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+
+      const minEscrow = Number(data.min_escrow_flop || 0);
+      // 命中理想低托管（<= maxFlop，如 0.8~1.0 FLOP）直接返回！
+      if (!Number.isFinite(minEscrow) || minEscrow <= maxFlop) {
+        return data;
+      }
+      // 否则记录价格最低且在允许上限内的备选矿工，继续查下一个模型看有没有更便宜的
+      if (minEscrow <= maxAcceptableEscrow) {
+        if (!bestFallback || minEscrow < Number(bestFallback.min_escrow_flop || Infinity)) {
+          bestFallback = data;
+        }
+      }
+      break;
     }
-    const coolUntil = cooldownMap.get(data.miner) || 0;
-    if (coolUntil > Date.now()) {
-      await new Promise((r) => setTimeout(r, 1200));
-      continue;
-    }
-    if (requireIdle && typeof data.waiting === "number" && data.waiting > 0) {
-      await new Promise((r) => setTimeout(r, 1200));
-      continue;
-    }
-    return data;
   }
-  throw new Error(requireIdle ? "暂未抽到 waiting=0 的空闲矿工" : "抽到的矿工均在冷却中");
+
+  if (bestFallback) return bestFallback;
+  throw new Error(requireIdle ? "暂未抽到 waiting=0 的低托管空闲矿工" : `所有候选模型当前最低托管均超过上限(${maxAcceptableEscrow} FLOP)或矿工冷却中`);
 }
 
 function parseChannelValue(channelId, rawOpt) {
@@ -1247,10 +1271,16 @@ class AutopilotDashboard {
     this.busyAction = true;
     this.render();
 
+    // 余额充足时，若所有模型都涨价，也允许自动兜底接 <= 4 FLOP 的矿工（始终守住 minFree + 0.15 底线）
+    const maxSafeSpend = starterProtect
+      ? Math.min(1.0, Math.max(0.8, this.chain.freeFlop - 0.15))
+      : Math.min(4.0, Math.max(1.0, this.chain.freeFlop - this.opts.minFree - 0.15));
+
     let picked;
     try {
       picked = await pickReadyMiner(this.opts.pickerBase, this.opts.model, plan.spend, this.cooldownMap, {
         requireIdle: starterProtect,
+        maxAcceptableEscrow: maxSafeSpend,
       });
       this.lastMiner = picked;
     } catch (err) {
@@ -1263,11 +1293,11 @@ class AutopilotDashboard {
     const minEscrow = Number(picked.min_escrow_flop || 0);
     let actualSpend = plan.spend;
     if (Number.isFinite(minEscrow) && minEscrow > actualSpend) {
-      if (this.chain.freeFlop >= minEscrow + 0.15 && minEscrow <= 1.0) {
+      if (minEscrow <= maxSafeSpend) {
         actualSpend = minEscrow;
       } else {
         this.busyAction = false;
-        this.addLog("warn", `矿工最低托管 ${minEscrow} FLOP 偏高，等待 60 秒重抽`);
+        this.addLog("warn", `矿工最低托管 ${minEscrow} FLOP 偏高（安全上限 ${maxSafeSpend.toFixed(2)} FLOP），等待 60 秒重抽`);
         await this.waitSeconds(60, "等待低托管矿工出现");
         return;
       }
