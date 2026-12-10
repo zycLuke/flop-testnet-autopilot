@@ -27,8 +27,23 @@ const TESTNET_GENESIS = FLOP_NETWORK_PROFILES.testnet.expectedGenesisHash;
 const DEFAULT_RPC = FLOP_NETWORK_PROFILES.testnet.rpc; // wss://testnet.flop.network
 const FAUCET_ENDPOINT = FLOP_NETWORK_PROFILES.testnet.faucet; // https://faucet.flop.network
 const DEFAULT_PICKER_BASE = "https://live.138-201-203-184.sslip.io";
-const DEFAULT_MODEL = "auto"; // 自动在 8b / 4b / 1.7b / 14b 中挑最低托管且空闲的在线矿工
-const AUTO_MODELS = ["qwen/qwen3-8b", "qwen/qwen3-4b", "qwen/qwen3-1.7b", "qwen/qwen3-14b"];
+const DEFAULT_MODEL = "auto"; // 按每 FLOP 最高实跑算力 G_n 优先：4b(0.9) > 14b(3.5) > 8b > 1.7b
+const AUTO_MODELS = ["qwen/qwen3-4b", "qwen/qwen3-14b", "qwen/qwen3-8b", "qwen/qwen3-1.7b"];
+const DEFAULT_MAX_TOKENS = 1024;
+const RICH_PROMPTS = [
+  "Write a thorough, well-structured technical guide explaining how Raft consensus achieves leader election, log replication, safety guarantees, and split-brain prevention in distributed systems. Include concrete step-by-step message flows, failure recovery edge cases, and a practical comparison with Paxos and PBFT.",
+  "Provide a comprehensive deep dive into modern GPU transformer inference optimization. Cover KV-cache memory layout, PagedAttention, continuous batching, speculative decoding, FlashAttention tiling on SRAM versus HBM, and FP8/INT8 quantization trade-offs with concrete numerical examples.",
+  "Explain in detail how zero-knowledge proof systems work in practice, comparing Groth16, PLONK, and STARKs. Walk through arithmetic circuits, R1CS versus PLONKish arithmetization, polynomial commitments (KZG vs FRI), trusted setup assumptions, proof sizes, prover costs, and verification latency.",
+  "Write an in-depth engineering overview of LSM-tree storage engines such as RocksDB and Pebble compared to B+Tree engines like InnoDB. Explain memtables, WAL durability, SSTable levels, Bloom filters, leveled versus tiered compaction, write/read/space amplification, and tuning strategies under heavy write workloads.",
+  "Give a detailed architectural explanation of TCP congestion control evolution from Tahoe and Reno to CUBIC and BBR. Describe slow start, congestion avoidance, fast retransmit, packet pacing, bottleneck bandwidth and RTT estimation, bufferbloat, and how QUIC improves connection migration and head-of-line blocking.",
+  "Provide a complete technical tutorial on Linux memory management and virtual memory internals. Explain multi-level page tables, TLB misses, copy-on-write fork, demand paging, huge pages, the page cache, OOM killer scoring, NUMA locality, and how eBPF helps profile latency bottlenecks.",
+  "Explain how Substrate and Polkadot-style modular blockchains work under the hood. Cover runtime Wasm upgrades without hard forks, SCALE encoding, storage trie merkle proofs, BABE/GRANDPA consensus finality, transaction weight and dynamic fee multipliers, and state channel dispute resolution.",
+  "Write a detailed software architecture guide on building fault-tolerant event-driven microservices. Cover idempotency keys, the transactional outbox pattern, exactly-once versus at-least-once delivery semantics, backpressure, circuit breakers, Saga orchestration versus choreography, and distributed tracing.",
+];
+
+function pickRichPrompt() {
+  return RICH_PROMPTS[Math.floor(Math.random() * RICH_PROMPTS.length)];
+}
 const DEFAULT_AGENT_VOUCHER_INSTRUMENT =
   "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee";
 
@@ -197,8 +212,8 @@ function parseArgs(argv) {
     rpcTimeout: Number(process.env.FLOP_RPC_TIMEOUT_MS || "60000"),
     model: DEFAULT_MODEL,
     pickerBase: DEFAULT_PICKER_BASE,
-    spendFlop: null, // null = 自动动态拆单（单笔上限 4 FLOP）；传数字可固定单笔托管额
-    maxAutoSpend: 4.0,
+    spendFlop: null, // null = 贴底线最省币模式（优先 1 FLOP 配 4b，或按矿工最低托管锁，避免大锁仓小算力亏 Voucher）
+    maxTokens: DEFAULT_MAX_TOKENS,
     minFree: 1.2,
     starterMaxFee: 0.05,
     normalMaxFee: 0.5,
@@ -215,6 +230,7 @@ function parseArgs(argv) {
     else if (a === "--model") opts.model = argv[++i] || DEFAULT_MODEL;
     else if (a === "--picker") opts.pickerBase = (argv[++i] || DEFAULT_PICKER_BASE).replace(/\/+$/, "");
     else if (a === "--spend-flop") opts.spendFlop = Number(argv[++i]);
+    else if (a === "--max-tokens") opts.maxTokens = Number(argv[++i] || String(DEFAULT_MAX_TOKENS));
     else if (a === "--min-free") opts.minFree = Number(argv[++i] || "1.2");
     else if (a === "--starter-max-fee") opts.starterMaxFee = Number(argv[++i] || "0.05");
     else if (a === "--reclaim-max-fee") opts.reclaimMaxFee = Number(argv[++i] || "2.0");
@@ -228,8 +244,9 @@ function parseArgs(argv) {
 
 选项：
   --dry-run                只读预览图形化面板，不输密码、不发任何交易
-  --model <模型>           推理模型（默认 ${DEFAULT_MODEL}）
-  --spend-flop <FLOP>      固定单笔托管额（不填则自动动态拆单，余额充足时单笔上限 4 FLOP）
+  --model <模型>           推理模型（默认 ${DEFAULT_MODEL}：按每 FLOP 最高 G_n 优选 4b/14b/8b/1.7b）
+  --spend-flop <FLOP>      固定单笔托管额（不填则贴底线锁 1 FLOP 或矿工最低托管，最大化 G_n/FLOP）
+  --max-tokens <数>        单轮最大输出 token 数（默认 ${DEFAULT_MAX_TOKENS}，拉满实跑算力 G_n）
   --min-free <FLOP>        循环刷推理保留的最低余额（默认 1.2 FLOP）
   --starter-max-fee <FLOP> 首笔 1 FLOP 保护 gas 上限（默认 0.05 FLOP）
   --reclaim-max-fee <FLOP> 卡单退款 gas 上限（默认 2.0 FLOP）
@@ -1329,11 +1346,11 @@ class AutopilotDashboard {
     }
     const available = Math.floor((freeFlop - this.opts.minFree) * 10) / 10;
     if (available >= 1.0) {
-      // 动态拆单：按可花余额自适应（1.0 ~ 4.0 FLOP），减少单次长连接断连风险并始终守住 minFree 底线
-      const spend = Number(Math.min(this.opts.maxAutoSpend, available).toFixed(1));
-      return { spend, starterProtect: false };
+      // 新规 min(锁仓, 实跑 G_n × 固定价)：按 1.0 FLOP 贴矿工最低门槛锁，配 1024-token 长推理最大化每 FLOP 算力产出
+      return { spend: 1.0, starterProtect: false };
     }
-    if (freeFlop >= 0.9 && (freeFlop < 1.35 || this.forceNeedSpend)) {
+    // 首笔 1 FLOP 破冰保护仅在全新零 Voucher 钱包或服务端明确报 agent_spend_missing 时触发，避免老钱包误穿 1.2 FLOP 底线
+    if (freeFlop >= 0.9 && ((this.chain.voucherFlop === 0 && freeFlop < 1.35) || this.forceNeedSpend)) {
       return { spend: 0.8, starterProtect: true };
     }
     return { spend: 0, starterProtect: false };
@@ -1395,11 +1412,12 @@ class AutopilotDashboard {
       typeof picked.rpc === "string" && /^wss:\/\/[a-zA-Z0-9.-]+/.test(picked.rpc) ? picked.rpc : "";
     const sessionRpc = this.opts.rpc === DEFAULT_RPC && pickedRpc ? pickedRpc : this.opts.rpc;
 
+    const promptText = pickRichPrompt();
     this.stage = "执行推理 (INFER)";
-    this.stageDetail = `矿工 ${shortAddr(picked.miner)} | 托管 ${actualSpend} FLOP | ${picked.model}`;
+    this.stageDetail = `矿工 ${shortAddr(picked.miner)} | 托管 ${actualSpend} FLOP | ${picked.model} (${this.opts.maxTokens}t)`;
     this.addLog(
       "info",
-      `发起推理：矿工 ${shortAddr(picked.miner)} | 托管 ${actualSpend} FLOP | waiting=${picked.waiting ?? "?"} | rpc=${sessionRpc.replace(/^wss:\/\//, "")}`
+      `发起推理：矿工 ${shortAddr(picked.miner)} | ${picked.model} | 托管 ${actualSpend} FLOP | maxTokens=${this.opts.maxTokens} | w=${picked.waiting ?? "?"}`
     );
     const openStartBlock = this.chain.bestBlock;
 
@@ -1431,9 +1449,9 @@ class AutopilotDashboard {
       "--max-duration",
       "1200",
       "--max-tokens",
-      "32",
+      String(this.opts.maxTokens),
       "--prompt",
-      "Reply with the word OK and nothing else.",
+      promptText,
       "--json",
     ];
 

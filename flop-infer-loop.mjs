@@ -25,8 +25,10 @@ const NETWORK = "testnet";
 const TESTNET_GENESIS = FLOP_NETWORK_PROFILES.testnet.expectedGenesisHash;
 const DEFAULT_RPC = FLOP_NETWORK_PROFILES.testnet.rpc; // wss://testnet.flop.network
 const DEFAULT_PICKER_BASE = "https://live.138-201-203-184.sslip.io";
-const DEFAULT_MODEL = "auto"; // 自动在 8b / 4b / 1.7b / 14b 中挑最低托管且空闲的在线矿工
-const AUTO_MODELS = ["qwen/qwen3-8b", "qwen/qwen3-4b", "qwen/qwen3-1.7b", "qwen/qwen3-14b"];
+const DEFAULT_MODEL = "auto"; // 按每 FLOP 最高实跑算力 G_n 优先：4b(0.9) > 14b(3.5) > 8b > 1.7b
+const AUTO_MODELS = ["qwen/qwen3-4b", "qwen/qwen3-14b", "qwen/qwen3-8b", "qwen/qwen3-1.7b"];
+const DEFAULT_PROMPT =
+  "Write a thorough, well-structured technical guide explaining how Raft consensus achieves leader election, log replication, safety guarantees, and split-brain prevention in distributed systems. Include concrete step-by-step message flows, failure recovery edge cases, and a practical comparison with Paxos and PBFT.";
 const DEFAULT_AGENT_VOUCHER_INSTRUMENT =
   "0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee";
 
@@ -65,8 +67,8 @@ function parseArgs(argv) {
     maxFlop: null, // null = 自动按余额决定（首笔 1 FLOP 用 0.8，充足余额用 1）
     minFree: 1.2,
     maxDuration: 1200,
-    maxTokens: 32,
-    prompt: "Reply with the word OK and nothing else.",
+    maxTokens: 1024,
+    prompt: DEFAULT_PROMPT,
     dryRun: false,
     once: false,
     delaySeconds: 15,
@@ -388,15 +390,15 @@ async function main() {
   log(`当前链上状态 | 区块 #${status.bestBlock} | 可用余额: ${formatFlop(status.freeAtoms)} FLOP | Agent Vouchers: ${formatFlop(status.voucherAtoms)} | 基准 gas: ${feeText}`);
 
   // 决定托管金额（自动适配首笔 1 FLOP 与后续 10 FLOP）
-  const decideSpend = (freeFlop) => {
+  const decideSpend = (freeFlop, voucherFlop = 0) => {
     if (opts.maxFlop !== null && Number.isFinite(opts.maxFlop) && opts.maxFlop > 0) {
       return { spend: opts.maxFlop, isStarterSingleShot: false };
     }
     const available = Math.floor((freeFlop - opts.minFree) * 10) / 10;
     if (available >= 1.0) {
-      return { spend: Number(Math.min(4.0, available).toFixed(1)), isStarterSingleShot: false };
+      return { spend: 1.0, isStarterSingleShot: false };
     }
-    if (freeFlop >= 0.9 && freeFlop < 1.35) {
+    if (freeFlop >= 0.9 && freeFlop < 1.35 && voucherFlop === 0) {
       // 首次领水 1 FLOP 场景：用 0.8 FLOP 跑 1 笔（留 ~0.2 FLOP 付 gas，满足 >= 0.5 FLOP 补领门槛）
       return { spend: 0.8, isStarterSingleShot: true };
     }
@@ -406,7 +408,7 @@ async function main() {
   const cooldownMap = new Map();
 
   if (opts.dryRun) {
-    const plan = decideSpend(status.freeFlop);
+    const plan = decideSpend(status.freeFlop, status.voucherFlop);
     const probeFlop = plan.spend > 0 ? plan.spend : 0.8;
     const starterProtect = status.freeFlop < 1.5;
     if (starterProtect) {
@@ -466,7 +468,7 @@ async function main() {
       await sleep(30);
       continue;
     }
-    const plan = decideSpend(cur.freeFlop);
+    const plan = decideSpend(cur.freeFlop, cur.voucherFlop);
 
     const curFeeText = cur.probeFeeAtoms === null ? "未知" : `${formatFlop(cur.probeFeeAtoms)} FLOP`;
     log(`--- 第 ${round} 轮 | 可用余额: ${formatFlop(cur.freeAtoms)} FLOP | Agent Vouchers: ${formatFlop(cur.voucherAtoms)} | 基准 gas: ${curFeeText} ---`);
