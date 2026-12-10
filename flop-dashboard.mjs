@@ -1384,9 +1384,17 @@ class AutopilotDashboard {
       }
     }
 
+    // 仅在执行 session run 时优先使用矿工目录返回的配套直连 wss:// RPC（避开官方公共节点的 Cloudflare WS 长连接踢断；官方 CLI --network testnet 仍会强制校验官方 Genesis Hash）
+    const pickedRpc =
+      typeof picked.rpc === "string" && /^wss:\/\/[a-zA-Z0-9.-]+/.test(picked.rpc) ? picked.rpc : "";
+    const sessionRpc = this.opts.rpc === DEFAULT_RPC && pickedRpc ? pickedRpc : this.opts.rpc;
+
     this.stage = "执行推理 (INFER)";
     this.stageDetail = `矿工 ${shortAddr(picked.miner)} | 托管 ${actualSpend} FLOP | ${picked.model}`;
-    this.addLog("info", `发起推理：矿工 ${shortAddr(picked.miner)} | 托管 ${actualSpend} FLOP | waiting=${picked.waiting ?? "?"}`);
+    this.addLog(
+      "info",
+      `发起推理：矿工 ${shortAddr(picked.miner)} | 托管 ${actualSpend} FLOP | waiting=${picked.waiting ?? "?"} | rpc=${sessionRpc.replace(/^wss:\/\//, "")}`
+    );
     const openStartBlock = this.chain.bestBlock;
 
     const args = [
@@ -1395,7 +1403,7 @@ class AutopilotDashboard {
       "--network",
       NETWORK,
       "--rpc",
-      this.opts.rpc,
+      sessionRpc,
       "--rpc-timeout",
       String(this.opts.rpcTimeout),
       "--keystore",
@@ -1423,7 +1431,8 @@ class AutopilotDashboard {
       "--json",
     ];
 
-    const res = await spawnAsync("npx", args, { FLOP_PW: this.password }, 22 * 60 * 1000);
+    // 测试网实际出块约 1.39s/块，1200 块通道寿命约 28~29 分钟，因此硬超时设为 30 分钟绝不误杀慢单
+    const res = await spawnAsync("npx", args, { FLOP_PW: this.password }, 30 * 60 * 1000);
     this.busyAction = false;
 
     const outJson = parseJsonOutput(res.stdout);

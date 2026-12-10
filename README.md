@@ -94,7 +94,7 @@ node ./flop-dashboard.mjs --keystore ./wallet.json \
    - 检测到余额在 `0.9 ~ 1.35 FLOP` 时自动开启首笔保护：仅当链上实时基准 Gas `<= 0.05 FLOP` 且矿工 `waiting=0` 时，才花 `0.8 FLOP` 跑 1 笔（留 `~0.2 FLOP` 付 gas，同时满足 `>= 0.5 FLOP` 的 10 FLOP 补领门槛）。
 3. **每日 `10 FLOP` 动态拆单刷 Voucher**：
    - 24 小时冷却结束后自动再领 `10 FLOP`，按可花余额**动态拆单（单笔上限 `4 FLOP`，可用 `--spend-flop` 自定义）**，例如 `10 FLOP` 分 3 笔（`4 + 4 + 1 FLOP`）、`6 FLOP` 分 2 笔（`4 + 0.8 FLOP` 或直接适配 `3.5 FLOP` 的 `8b/14b` 矿工），既减少断连风险又快速刷完，始终守住 `1.2 FLOP` 安全底线。
-   - 推理子进程硬超时设为 **22 分钟**（长于通道 `1200 秒 = 20 分钟` 寿命，不误杀慢单），失败矿工自动冷却 45 分钟；超时未返回 JSON 时会自动用 220 区块事件窗口秒级捞出通道 ID 用于到期自动退款。
+   - 推理子进程硬超时设为 **30 分钟**（完整覆盖测试网约 `1.39s/块 × 1200 块 ≈ 28 分钟` 的真实通道寿命，绝不误杀慢单），且 `session run` 优先走矿工配套直连 RPC 避开 Cloudflare WebSocket 中途断连（依然强制校验官方 Testnet Genesis Hash）；超时未返回 JSON 时会自动用 220 区块事件窗口秒级捞出通道 ID 用于到期自动退款。
 4. **卡单超时自动退款**：
    - 自动循环只对失败推理记录下来的通道 ID 做 O(1) 毫秒级检查（不阻塞刷单），按 `c` 可随时触发全网通道扫描；
    - 仅对已过 `openedAt + sla.maxDuration` 的 `Open` 通道调用 `computeChannel.timeout`（绝不误调 `finalize`）；

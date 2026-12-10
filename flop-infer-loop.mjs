@@ -368,7 +368,7 @@ function runSessionOnce({ keystorePath, password, rpc, rpcTimeout, miner, endpoi
       FLOP_PW: password,
     },
     maxBuffer: 10 * 1024 * 1024,
-    timeout: 22 * 60 * 1000,
+    timeout: 30 * 60 * 1000,
   });
 }
 
@@ -515,12 +515,16 @@ async function main() {
       }
     }
 
-    log(`选中矿工: ${picked.miner} | endpoint: ${picked.endpoint} | 模型: ${picked.model} | 托管: ${actualSpend} FLOP`);
+    const pickedRpc =
+      typeof picked.rpc === "string" && /^wss:\/\/[a-zA-Z0-9.-]+/.test(picked.rpc) ? picked.rpc : "";
+    const sessionRpc = opts.rpc === DEFAULT_RPC && pickedRpc ? pickedRpc : opts.rpc;
+
+    log(`选中矿工: ${picked.miner} | endpoint: ${picked.endpoint} | 模型: ${picked.model} | 托管: ${actualSpend} FLOP | sessionRpc: ${sessionRpc}`);
 
     const res = runSessionOnce({
       keystorePath: ks.path,
       password,
-      rpc: opts.rpc,
+      rpc: sessionRpc,
       rpcTimeout: opts.rpcTimeout,
       miner: picked.miner,
       endpoint: picked.endpoint,
