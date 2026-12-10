@@ -392,8 +392,9 @@ async function main() {
     if (opts.maxFlop !== null && Number.isFinite(opts.maxFlop) && opts.maxFlop > 0) {
       return { spend: opts.maxFlop, isStarterSingleShot: false };
     }
-    if (freeFlop >= opts.minFree + 1.0) {
-      return { spend: 1, isStarterSingleShot: false };
+    const available = Math.floor((freeFlop - opts.minFree) * 10) / 10;
+    if (available >= 1.0) {
+      return { spend: Number(Math.min(4.0, available).toFixed(1)), isStarterSingleShot: false };
     }
     if (freeFlop >= 0.9 && freeFlop < 1.35) {
       // 首次领水 1 FLOP 场景：用 0.8 FLOP 跑 1 笔（留 ~0.2 FLOP 付 gas，满足 >= 0.5 FLOP 补领门槛）

@@ -197,6 +197,8 @@ function parseArgs(argv) {
     rpcTimeout: Number(process.env.FLOP_RPC_TIMEOUT_MS || "60000"),
     model: DEFAULT_MODEL,
     pickerBase: DEFAULT_PICKER_BASE,
+    spendFlop: null, // null = 自动动态拆单（单笔上限 4 FLOP）；传数字可固定单笔托管额
+    maxAutoSpend: 4.0,
     minFree: 1.2,
     starterMaxFee: 0.05,
     normalMaxFee: 0.5,
@@ -212,6 +214,7 @@ function parseArgs(argv) {
     else if (a === "--rpc-timeout") opts.rpcTimeout = Number(argv[++i] || "60000");
     else if (a === "--model") opts.model = argv[++i] || DEFAULT_MODEL;
     else if (a === "--picker") opts.pickerBase = (argv[++i] || DEFAULT_PICKER_BASE).replace(/\/+$/, "");
+    else if (a === "--spend-flop") opts.spendFlop = Number(argv[++i]);
     else if (a === "--min-free") opts.minFree = Number(argv[++i] || "1.2");
     else if (a === "--starter-max-fee") opts.starterMaxFee = Number(argv[++i] || "0.05");
     else if (a === "--reclaim-max-fee") opts.reclaimMaxFee = Number(argv[++i] || "2.0");
@@ -226,6 +229,7 @@ function parseArgs(argv) {
 选项：
   --dry-run                只读预览图形化面板，不输密码、不发任何交易
   --model <模型>           推理模型（默认 ${DEFAULT_MODEL}）
+  --spend-flop <FLOP>      固定单笔托管额（不填则自动动态拆单，余额充足时单笔上限 4 FLOP）
   --min-free <FLOP>        循环刷推理保留的最低余额（默认 1.2 FLOP）
   --starter-max-fee <FLOP> 首笔 1 FLOP 保护 gas 上限（默认 0.05 FLOP）
   --reclaim-max-fee <FLOP> 卡单退款 gas 上限（默认 2.0 FLOP）
@@ -1311,8 +1315,17 @@ class AutopilotDashboard {
   }
 
   decideSpendAmount(freeFlop) {
-    if (freeFlop >= this.opts.minFree + 1.0) {
-      return { spend: 1, starterProtect: false };
+    if (this.opts.spendFlop !== null && Number.isFinite(this.opts.spendFlop) && this.opts.spendFlop > 0) {
+      if (freeFlop >= this.opts.minFree + this.opts.spendFlop) {
+        return { spend: this.opts.spendFlop, starterProtect: false };
+      }
+      return { spend: 0, starterProtect: false };
+    }
+    const available = Math.floor((freeFlop - this.opts.minFree) * 10) / 10;
+    if (available >= 1.0) {
+      // 动态拆单：按可花余额自适应（1.0 ~ 4.0 FLOP），减少单次长连接断连风险并始终守住 minFree 底线
+      const spend = Number(Math.min(this.opts.maxAutoSpend, available).toFixed(1));
+      return { spend, starterProtect: false };
     }
     if (freeFlop >= 0.9 && (freeFlop < 1.35 || this.forceNeedSpend)) {
       return { spend: 0.8, starterProtect: true };
