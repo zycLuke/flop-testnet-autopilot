@@ -526,6 +526,45 @@ async function pickReadyMiner(pickerBase, model, maxFlop, cooldownMap, { require
   throw new Error(requireIdle ? "暂未抽到 waiting=0 的低托管空闲矿工" : `所有候选模型当前最低托管均超过上限(${maxAcceptableEscrow} FLOP)或矿工冷却中`);
 }
 
+async function findRecentOpenedChannels(rpcUrl, rpcTimeout, address, startBlock, span = 120) {
+  if (!startBlock || !Number.isFinite(startBlock)) return [];
+  const api = await connectFlopApi(rpcUrl, undefined, {
+    timeoutMs: Math.max(15000, rpcTimeout),
+    expectedGenesisHash: TESTNET_GENESIS,
+  });
+  const found = new Set();
+  try {
+    const latestBlock = (await api.rpc.chain.getHeader()).number.toNumber();
+    const fromB = Math.max(1, startBlock - 5);
+    const toB = Math.min(latestBlock, startBlock + span);
+    for (let s = fromB; s <= toB; s += 15) {
+      const batch = [];
+      for (let b = s; b <= Math.min(toB, s + 14); b++) {
+        batch.push(
+          (async () => {
+            const h = await api.rpc.chain.getBlockHash(b);
+            const events = await api.query.system.events.at(h);
+            for (const rec of events) {
+              const { event } = rec;
+              if (event.section === "computeChannel" && (event.method === "ForceOpenRequested" || event.method === "ChannelOpened")) {
+                const str = JSON.stringify(event.data.toHuman());
+                if (str.includes(address)) {
+                  const m = str.match(/0x[0-9a-fA-F]{64}/);
+                  if (m) found.add(m[0].toLowerCase());
+                }
+              }
+            }
+          })().catch(() => {})
+        );
+      }
+      await Promise.all(batch);
+    }
+  } finally {
+    await api.disconnect().catch(() => {});
+  }
+  return [...found];
+}
+
 function parseChannelValue(channelId, rawOpt) {
   if (!rawOpt || rawOpt.isNone) return null;
   const val = rawOpt.isSome ? rawOpt.unwrap() : rawOpt;
@@ -1335,6 +1374,7 @@ class AutopilotDashboard {
     this.stage = "执行推理 (INFER)";
     this.stageDetail = `矿工 ${shortAddr(picked.miner)} | 托管 ${actualSpend} FLOP | ${picked.model}`;
     this.addLog("info", `发起推理：矿工 ${shortAddr(picked.miner)} | 托管 ${actualSpend} FLOP | waiting=${picked.waiting ?? "?"}`);
+    const openStartBlock = this.chain.bestBlock;
 
     const args = [
       "--yes",
@@ -1373,10 +1413,6 @@ class AutopilotDashboard {
     const res = await spawnAsync("npx", args, { FLOP_PW: this.password }, 22 * 60 * 1000);
     this.busyAction = false;
 
-    if (res.timedOut) {
-      this.manualReclaimRequested = true;
-    }
-
     const outJson = parseJsonOutput(res.stdout);
     const errJson = parseJsonOutput(res.stderr);
     const rawMsg = [errJson?.message, res.stderr, res.stdout].filter(Boolean).join("\n").trim();
@@ -1414,27 +1450,34 @@ class AutopilotDashboard {
       this.state.stats.inferFailed += 1;
       this.cooldownMap.set(picked.miner, Date.now() + MINER_COOLDOWN_MS);
       const stuckChannel = errJson?.channel || outJson?.channel || null;
+      const recoveredIds = [];
       if (stuckChannel && /^0x[0-9a-fA-F]{64}$/.test(stuckChannel)) {
-        const norm = stuckChannel.toLowerCase();
+        recoveredIds.push(stuckChannel.toLowerCase());
+      } else if (openStartBlock) {
+        // 超时/断连未返回 JSON 时，用 5 秒精确区块窗口查事件捞出通道 ID（绝不扫全网百万条历史通道！）
+        const foundIds = await findRecentOpenedChannels(this.opts.rpc, this.opts.rpcTimeout, this.ks.address, openStartBlock, 220).catch(
+          () => []
+        );
+        recoveredIds.push(...foundIds);
+      }
+      for (const norm of recoveredIds) {
         if (!this.state.knownStuckChannels.includes(norm)) {
           this.state.knownStuckChannels.push(norm);
         }
       }
       saveState(this.state);
-      this.addLog(
-        "warn",
-        `推理未结算，矿工 ${shortAddr(picked.miner)} 冷却 45 分钟${stuckChannel ? `（已记录通道 ${stuckChannel.slice(0, 12)}... 到期自动退款）` : ""}`,
-        {
-          event: "infer_failed",
-          miner: picked.miner,
-          endpoint: picked.endpoint,
-          spendFlop: actualSpend,
-          channel: stuckChannel,
-          code: errJson?.code || null,
-          exitStatus: res.status,
-          raw: rawMsg.slice(0, 800),
-        }
-      );
+      const trackedNote =
+        recoveredIds.length > 0 ? `（已自动锁定通道 ${recoveredIds[0].slice(0, 12)}... 到期自动退款）` : "";
+      this.addLog("warn", `推理未结算，矿工 ${shortAddr(picked.miner)} 冷却 45 分钟${trackedNote}`, {
+        event: "infer_failed",
+        miner: picked.miner,
+        endpoint: picked.endpoint,
+        spendFlop: actualSpend,
+        channel: recoveredIds[0] || stuckChannel,
+        code: errJson?.code || null,
+        exitStatus: res.status,
+        raw: rawMsg.slice(0, 800),
+      });
       await this.refreshChain(true);
       await this.waitSeconds(30, "30 秒后换矿工重试");
     }
