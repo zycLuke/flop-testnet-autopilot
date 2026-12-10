@@ -230,8 +230,10 @@ function parseArgs(argv) {
     else if (a === "--model") opts.model = argv[++i] || DEFAULT_MODEL;
     else if (a === "--picker") opts.pickerBase = (argv[++i] || DEFAULT_PICKER_BASE).replace(/\/+$/, "");
     else if (a === "--spend-flop") opts.spendFlop = Number(argv[++i]);
-    else if (a === "--max-tokens") opts.maxTokens = Number(argv[++i] || String(DEFAULT_MAX_TOKENS));
-    else if (a === "--min-free") opts.minFree = Number(argv[++i] || "1.2");
+    else if (a === "--max-tokens") {
+      const n = Math.trunc(Number(argv[++i]));
+      opts.maxTokens = Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_TOKENS;
+    } else if (a === "--min-free") opts.minFree = Number(argv[++i] || "1.2");
     else if (a === "--starter-max-fee") opts.starterMaxFee = Number(argv[++i] || "0.05");
     else if (a === "--reclaim-max-fee") opts.reclaimMaxFee = Number(argv[++i] || "2.0");
     else if (a === "--dry-run") opts.dryRun = true;
@@ -500,12 +502,18 @@ async function queryChainStatus(rpcUrl, rpcTimeout, address) {
   }
 }
 
-async function pickReadyMiner(pickerBase, model, maxFlop, cooldownMap, { requireIdle = false, maxAcceptableEscrow = 1.0 } = {}) {
+async function pickReadyMiner(
+  pickerBase,
+  model,
+  maxFlop,
+  cooldownMap,
+  { requireIdle = false, maxAcceptableEscrow = 1.0, maxTokens = DEFAULT_MAX_TOKENS } = {}
+) {
   const candidates = !model || model === "auto" ? AUTO_MODELS : [model];
   let bestFallback = null;
 
   for (const m of candidates) {
-    const url = `${pickerBase}/pick?model=${encodeURIComponent(m)}&flop=${encodeURIComponent(String(maxFlop))}`;
+    const url = `${pickerBase}/pick?model=${encodeURIComponent(m)}&flop=${encodeURIComponent(String(maxFlop))}&maxTokens=${encodeURIComponent(String(maxTokens))}`;
     for (let i = 0; i < (candidates.length > 1 ? 2 : 5); i++) {
       let res;
       try {
@@ -517,6 +525,7 @@ async function pickReadyMiner(pickerBase, model, maxFlop, cooldownMap, { require
       const data = await res.json().catch(() => null);
       if (!data?.miner || !data?.endpoint) break;
       if (!/^https:\/\/[a-zA-Z0-9.-]+/.test(String(data.endpoint))) break;
+      if (!data.model || data.model === "auto") data.model = m;
 
       const coolUntil = cooldownMap.get(data.miner) || 0;
       if (coolUntil > Date.now()) {
@@ -739,6 +748,7 @@ class AutopilotDashboard {
 
   addLog(level, msg, extra = null) {
     const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    const singleLineMsg = String(msg ?? "").replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
     const icon =
       level === "ok"
         ? `${C.brightGreen}✅`
@@ -749,9 +759,9 @@ class AutopilotDashboard {
             : level === "money"
               ? `${C.brightGreen}🎉`
               : `${C.cyan}•`;
-    this.logs.push(`${C.gray}[${t}]${C.reset} ${icon}${C.reset} ${msg}`);
+    this.logs.push(`${C.gray}[${t}]${C.reset} ${icon}${C.reset} ${singleLineMsg}`);
     if (this.logs.length > 200) this.logs.shift();
-    appendFileLog(level, msg, extra);
+    appendFileLog(level, singleLineMsg, extra);
     if (!this.opts.snapshot) this.render();
   }
 
@@ -1304,9 +1314,12 @@ class AutopilotDashboard {
       this.state.nextClaimAt = targetAt;
       saveState(this.state);
       const w = Math.max(60, Math.ceil((targetAt - Date.now()) / 1000));
+      const chunkSec = Math.min(w, 10 * 60);
       this.addLog("warn", `触发 24h 冷却（${reason || "cooldown"}），将于 ${new Date(targetAt).toLocaleString("zh-CN", { hour12: false })} 自动再试`);
       this.stage = "24h 冷却等待 (COOLDOWN)";
-      await this.waitSeconds(w, "等待 24 小时冷却结束后自动领水");
+      await this.waitSeconds(chunkSec, "等待 24 小时冷却结束后自动领水（每 10 分钟巡检一次卡单）", {
+        displayUntil: targetAt,
+      });
       return;
     }
 
@@ -1385,6 +1398,7 @@ class AutopilotDashboard {
       picked = await pickReadyMiner(this.opts.pickerBase, this.opts.model, plan.spend, this.cooldownMap, {
         requireIdle: starterProtect,
         maxAcceptableEscrow: maxSafeSpend,
+        maxTokens: this.opts.maxTokens,
       });
       this.lastMiner = picked;
     } catch (err) {
@@ -1476,15 +1490,21 @@ class AutopilotDashboard {
       this.state.stats.inferSettled += 1;
       this.forceNeedSpend = false;
       saveState(this.state);
+      const replyPreview = String(outJson.reply || "").replace(/\s+/g, " ").trim().slice(0, 36);
+      const compTokens = outJson.completion_tokens ?? "?";
+      const finishReason = outJson.finish_reason ?? "?";
       this.addLog(
         "ok",
-        `推理已结算！reply="${String(outJson.reply).trim()}" | settle_tx=${String(outJson.settle_tx).slice(0, 14)}...`,
+        `推理已结算！tokens=${compTokens}(${finishReason}) | tx=${String(outJson.settle_tx).slice(0, 12)}... | "${replyPreview}..."`,
         {
           event: "infer_settled",
           miner: picked.miner,
           endpoint: picked.endpoint,
-          model: picked.model || this.opts.model,
+          model: picked.model,
           spendFlop: actualSpend,
+          maxTokens: this.opts.maxTokens,
+          completion_tokens: outJson.completion_tokens ?? null,
+          finish_reason: outJson.finish_reason ?? null,
           channel: outJson.channel,
           settle_tx: outJson.settle_tx,
           verified_turns: outJson.verified_turns,

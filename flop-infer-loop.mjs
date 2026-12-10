@@ -280,12 +280,18 @@ async function queryChainStatus(rpcUrl, rpcTimeout, address) {
   }
 }
 
-async function pickReadyMiner(pickerBase, model, maxFlop, cooldownMap, { requireIdle = false, maxAcceptableEscrow = 1.0 } = {}) {
+async function pickReadyMiner(
+  pickerBase,
+  model,
+  maxFlop,
+  cooldownMap,
+  { requireIdle = false, maxAcceptableEscrow = 1.0, maxTokens = 1024 } = {}
+) {
   const candidates = !model || model === "auto" ? AUTO_MODELS : [model];
   let bestFallback = null;
 
   for (const m of candidates) {
-    const url = `${pickerBase}/pick?model=${encodeURIComponent(m)}&flop=${encodeURIComponent(String(maxFlop))}`;
+    const url = `${pickerBase}/pick?model=${encodeURIComponent(m)}&flop=${encodeURIComponent(String(maxFlop))}&maxTokens=${encodeURIComponent(String(maxTokens))}`;
     for (let i = 0; i < (candidates.length > 1 ? 2 : 5); i++) {
       let res;
       try {
@@ -297,6 +303,7 @@ async function pickReadyMiner(pickerBase, model, maxFlop, cooldownMap, { require
       const data = await res.json().catch(() => null);
       if (!data?.miner || !data?.endpoint) break;
       if (!/^https:\/\/[a-zA-Z0-9.-]+/.test(String(data.endpoint))) break;
+      if (!data.model || data.model === "auto") data.model = m;
 
       const coolUntil = cooldownMap.get(data.miner) || 0;
       if (coolUntil > Date.now()) {
@@ -498,6 +505,7 @@ async function main() {
       picked = await pickReadyMiner(opts.pickerBase, opts.model, plan.spend, cooldownMap, {
         requireIdle: starterProtect,
         maxAcceptableEscrow: maxSafeSpend,
+        maxTokens: opts.maxTokens,
       });
     } catch (err) {
       log(`⚠️ 抽取在线矿工失败：${err.message}，60 秒后重试...`);
