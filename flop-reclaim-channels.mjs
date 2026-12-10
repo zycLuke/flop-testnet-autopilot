@@ -154,31 +154,65 @@ function parseChannelValue(channelId, rawOpt) {
   };
 }
 
-async function discoverWalletOpenChannels(api, address) {
-  log("正在分页扫描链上 computeChannel.channels（仅筛选属于本钱包且状态为 Open 的通道）...");
+async function discoverWalletOpenChannels(rpcUrl, rpcTimeout, address, existingApi = null) {
+  log("正在分页扫描链上 computeChannel.channels（支持断线自动续扫，仅筛选属于本钱包且状态为 Open 的通道）...");
   const matches = [];
+  const seen = new Set();
   let startKey;
   let scanned = 0;
+  let api = existingApi;
+  let ownsApi = false;
+  let retries = 0;
 
-  while (true) {
-    const page = await api.query.computeChannel.channels.entriesPaged({
-      args: [],
-      pageSize: 250,
-      startKey,
-    });
-    if (!page.length) break;
+  try {
+    while (true) {
+      try {
+        if (!api || !api.isConnected) {
+          if (api && ownsApi) await api.disconnect().catch(() => {});
+          api = await connectFlopApi(rpcUrl, undefined, {
+            timeoutMs: Math.max(15000, rpcTimeout),
+            expectedGenesisHash: TESTNET_GENESIS,
+          });
+          ownsApi = true;
+        }
 
-    for (const [storageKey, rawVal] of page) {
-      scanned += 1;
-      const cid = storageKey.args[0].toHex().toLowerCase();
-      const ch = parseChannelValue(cid, rawVal);
-      if (ch && ch.agent === address && ch.state === "Open") {
-        matches.push(ch);
+        const page = await api.query.computeChannel.channels.entriesPaged({
+          args: [],
+          pageSize: 500,
+          startKey,
+        });
+        retries = 0;
+        if (!page.length) break;
+
+        for (const [storageKey, rawVal] of page) {
+          const cid = storageKey.args[0].toHex().toLowerCase();
+          if (seen.has(cid)) continue;
+          seen.add(cid);
+          scanned += 1;
+          const ch = parseChannelValue(cid, rawVal);
+          if (ch && ch.agent === address && ch.state === "Open") {
+            matches.push(ch);
+          }
+        }
+
+        if (scanned % 5000 === 0) {
+          log(`扫描进度：已检查 ${scanned} 条通道，已找到本钱包 Open 通道 ${matches.length} 条...`);
+        }
+
+        if (page.length < 500) break;
+        startKey = page[page.length - 1][0].toHex();
+      } catch (err) {
+        retries += 1;
+        if (retries > 12) throw err;
+        log(`⚠️ 扫描第 ${scanned} 条时 RPC 断连（${err.message}），第 ${retries} 次自动重连并从断点续扫...`);
+        if (api && ownsApi) await api.disconnect().catch(() => {});
+        api = null;
+        ownsApi = true;
+        await new Promise((r) => setTimeout(r, 2500));
       }
     }
-
-    if (page.length < 250) break;
-    startKey = page[page.length - 1][0].toHex();
+  } finally {
+    if (api && ownsApi) await api.disconnect().catch(() => {});
   }
 
   log(`扫描完成：共检查 ${scanned} 条通道记录，找到属于本钱包的 Open 通道 ${matches.length} 条。`);
@@ -273,7 +307,7 @@ async function main() {
         targets.push(ch);
       }
     } else {
-      targets = await discoverWalletOpenChannels(api, ks.address);
+      targets = await discoverWalletOpenChannels(opts.rpc, opts.rpcTimeout, ks.address, api);
     }
 
     if (targets.length === 0) {

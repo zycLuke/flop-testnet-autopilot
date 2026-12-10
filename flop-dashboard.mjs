@@ -947,25 +947,54 @@ class AutopilotDashboard {
       if (needFull) {
         let startKey;
         let scanned = 0;
+        const seen = new Set();
+        let scanRetries = 0;
         while (!this.quitting) {
-          const page = await api.query.computeChannel.channels.entriesPaged({
-            args: [],
-            pageSize: 250,
-            startKey,
-          });
-          if (!page.length) break;
-          for (const [k, raw] of page) {
-            scanned += 1;
-            const cid = k.args[0].toHex().toLowerCase();
-            const ch = parseChannelValue(cid, raw);
-            if (ch && ch.agent === this.ks.address && ch.state === "Open") openList.push(ch);
+          try {
+            if (!api || !api.isConnected) {
+              if (api) await api.disconnect().catch(() => {});
+              api = await connectFlopApi(this.opts.rpc, undefined, {
+                timeoutMs: Math.max(15000, this.opts.rpcTimeout),
+                expectedGenesisHash: TESTNET_GENESIS,
+              });
+            }
+            const page = await api.query.computeChannel.channels.entriesPaged({
+              args: [],
+              pageSize: 500,
+              startKey,
+            });
+            scanRetries = 0;
+            if (!page.length) break;
+            for (const [k, raw] of page) {
+              const cid = k.args[0].toHex().toLowerCase();
+              if (seen.has(cid)) continue;
+              seen.add(cid);
+              scanned += 1;
+              const ch = parseChannelValue(cid, raw);
+              if (ch && ch.agent === this.ks.address && ch.state === "Open") openList.push(ch);
+            }
+            this.stageDetail = `扫描 Open 通道中（已扫 ${scanned} 条，找到 ${openList.length} 条）...`;
+            this.render();
+            if (page.length < 500) break;
+            startKey = page[page.length - 1][0].toHex();
+          } catch (scanErr) {
+            scanRetries += 1;
+            if (scanRetries > 12 || this.quitting) throw scanErr;
+            this.stageDetail = `RPC 断连，从第 ${scanned} 条断点自动续扫（重试 ${scanRetries}/12）...`;
+            this.render();
+            if (api) await api.disconnect().catch(() => {});
+            api = null;
+            await new Promise((r) => setTimeout(r, 2500));
           }
-          this.stageDetail = `扫描 Open 通道中（已扫 ${scanned} 条，找到 ${openList.length} 条）...`;
-          this.render();
-          if (page.length < 250) break;
-          startKey = page[page.length - 1][0].toHex();
         }
         if (this.quitting) return;
+        // 若主连接在续扫过程中重连过，确保 api 可用并同步最新区块与余额
+        if (!api || !api.isConnected) {
+          api = await connectFlopApi(this.opts.rpc, undefined, {
+            timeoutMs: Math.max(15000, this.opts.rpcTimeout),
+            expectedGenesisHash: TESTNET_GENESIS,
+          });
+        }
       } else {
         const stillOpen = [];
         for (const cid of this.state.knownStuckChannels) {
