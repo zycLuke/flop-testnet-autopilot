@@ -1090,6 +1090,12 @@ class AutopilotDashboard {
         this.state.knownStuckChannels = this.state.knownStuckChannels.filter((id) => id !== ch.channelId);
         saveState(this.state);
         freeAtoms = (await api.query.system.account(this.ks.address)).data.free.toBigInt();
+        this.chain.freeAtoms = freeAtoms;
+        this.chain.freeFlop = flopToNumber(freeAtoms);
+        this.openChannelsSummary = {
+          count: Math.max(0, this.openChannelsSummary.count - 1),
+          escrowAtoms: this.openChannelsSummary.escrowAtoms > ch.escrowAtoms ? this.openChannelsSummary.escrowAtoms - ch.escrowAtoms : 0n,
+        };
         this.addLog("ok", `通道退款成功！tx=${receipt.txHash.slice(0, 14)}... 当前可用余额 ${formatFlop(freeAtoms)} FLOP`);
       }
     } catch (err) {
