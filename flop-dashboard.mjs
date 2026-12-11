@@ -345,6 +345,7 @@ function loadState(keystorePath) {
   const empty = {
     keystore: keystorePath,
     pendingNonce: "",
+    pendingGrantBaselineFlop: null,
     nextClaimAt: 0,
     lastGrantAt: 0,
     knownStuckChannels: [],
@@ -971,6 +972,27 @@ class AutopilotDashboard {
     try {
       const data = await queryChainStatus(this.opts.rpc, this.opts.rpcTimeout, this.ks.address);
       this.chain = { ...data, error: "" };
+
+      // 如果之前有一笔已受理但未 finalized 的领水，而链上余额已经涨了 >= 0.9 FLOP，自动确认到账并累加统计
+      if (
+        this.state.pendingNonce &&
+        typeof this.state.pendingGrantBaselineFlop === "number" &&
+        data.freeFlop >= this.state.pendingGrantBaselineFlop + 0.9
+      ) {
+        const gained = (data.freeFlop - this.state.pendingGrantBaselineFlop).toFixed(2);
+        this.state.stats.grantsLanded += 1;
+        this.state.pendingNonce = "";
+        this.state.pendingGrantBaselineFlop = null;
+        this.state.lastGrantAt = Date.now();
+        this.state.nextClaimAt = Date.now() + 24 * 60 * 60 * 1000 + 2 * 60 * 1000;
+        this.forceNeedSpend = false;
+        saveState(this.state);
+        this.addLog("money", `检测到领水已链上到账（+${gained} FLOP），当前可用余额 ${formatFlop(data.freeAtoms)} FLOP！`, {
+          event: "faucet_landed_onchain",
+          gainedFlop: Number(gained),
+        });
+      }
+
       if (!silent) {
         this.addLog(
           "info",
@@ -1192,6 +1214,7 @@ class AutopilotDashboard {
     if (res.status === 0 && outJson) {
       if (outJson.finalized) {
         this.state.pendingNonce = "";
+        this.state.pendingGrantBaselineFlop = null;
         this.state.lastGrantAt = Date.now();
         this.state.nextClaimAt = Date.now() + 24 * 60 * 60 * 1000 + 2 * 60 * 1000;
         this.state.stats.grantsLanded += 1;
@@ -1209,6 +1232,7 @@ class AutopilotDashboard {
 
       if (outJson.nonce) {
         this.state.pendingNonce = String(outJson.nonce);
+        this.state.pendingGrantBaselineFlop = this.chain.freeFlop;
         saveState(this.state);
       }
       this.addLog("warn", `领水已受理但尚未 finalized，保留原 nonce=${this.state.pendingNonce} 复查`);
@@ -1273,6 +1297,7 @@ class AutopilotDashboard {
       // faucet_busy 明确未入队未出币；清空 pendingNonce 让 45 秒后的新 Date.now() 自然递增且不绕过 /limits 预检
       if (this.state.pendingNonce) {
         this.state.pendingNonce = "";
+        this.state.pendingGrantBaselineFlop = null;
         saveState(this.state);
       }
       const w = Math.max(BUSY_MIN_WAIT_SEC, retryAfterSec) + randomJitter(5, 15);
