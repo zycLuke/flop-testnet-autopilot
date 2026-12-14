@@ -1220,19 +1220,31 @@ class AutopilotDashboard {
 
     if (res.status === 0 && outJson) {
       if (outJson.finalized) {
+        const nonceTs = Number(outJson.nonce || this.state.pendingNonce || 0);
+        const isHistoricalReconcile =
+          Number.isFinite(nonceTs) && nonceTs > 1e12 && Date.now() - nonceTs > 2 * 60 * 60 * 1000;
         this.state.pendingNonce = "";
         this.state.pendingGrantBaselineFlop = null;
-        this.state.lastGrantAt = Date.now();
-        this.state.nextClaimAt = Date.now() + 24 * 60 * 60 * 1000 + 2 * 60 * 1000;
+        this.state.lastGrantAt = isHistoricalReconcile ? nonceTs : Date.now();
+        this.state.nextClaimAt = isHistoricalReconcile
+          ? Math.max(this.state.nextClaimAt, nonceTs + 24 * 60 * 60 * 1000 + 2 * 60 * 1000)
+          : Date.now() + 24 * 60 * 60 * 1000 + 2 * 60 * 1000;
         this.state.stats.grantsLanded += 1;
         this.forceNeedSpend = false;
         saveState(this.state);
-        this.addLog("money", `领水成功并已确认！获得 ${outJson.amount ?? "?"} FLOP | tx=${String(outJson.tx_hash || "").slice(0, 14)}...`, {
-          event: "faucet_success",
-          amount: outJson.amount,
-          tx_hash: outJson.tx_hash,
-          nonce: outJson.nonce,
-        });
+        this.addLog(
+          "money",
+          isHistoricalReconcile
+            ? `历史领水对账已确认（${outJson.amount ?? "?"} FLOP），将立即检查今日新额度！`
+            : `领水成功并已确认！获得 ${outJson.amount ?? "?"} FLOP | tx=${String(outJson.tx_hash || "").slice(0, 14)}...`,
+          {
+            event: "faucet_success",
+            historical: isHistoricalReconcile,
+            amount: outJson.amount,
+            tx_hash: outJson.tx_hash,
+            nonce: outJson.nonce,
+          }
+        );
         await this.refreshChain(false);
         return;
       }
@@ -1406,6 +1418,16 @@ class AutopilotDashboard {
     const feeLimit = starterProtect ? this.opts.starterMaxFee : this.opts.normalMaxFee;
 
     if (this.chain.probeFeeFlop !== null && this.chain.probeFeeFlop > feeLimit) {
+      // 高 Gas 暂停推理期间，领水不需要付 Gas！若 24h 冷却已过（或有待对账 nonce），趁机顺手先把今日水龙头领了，不白白浪费每日额度！
+      if ((Date.now() >= this.state.nextClaimAt || this.state.pendingNonce) && !this.forceNeedSpend) {
+        this.addLog(
+          "info",
+          `高 Gas 暂停推理中（${formatFlop(this.chain.probeFeeAtoms)} > ${feeLimit}），顺手检查/领取水龙头（领水免 Gas）...`
+        );
+        await this.runFaucetStep();
+        return;
+      }
+
       this.stage = "高 Gas 保护等待";
       const curFee = this.chain.probeFeeFlop;
       const now = Date.now();
