@@ -51,7 +51,9 @@ const FLOP_UNIT = 10n ** 18n;
 const BUSY_MIN_WAIT_SEC = 45;
 const RATE_LIMIT_WAIT_SEC = 20 * 60;
 const RECONCILE_WAIT_SEC = 3 * 60;
-const MINER_COOLDOWN_MS = 45 * 60 * 1000;
+const MINER_COOLDOWN_STEPS_MIN = [45, 120, 360]; // 连续失败矿工指数冷却：45分钟 -> 2小时 -> 6小时
+const HIGH_GAS_WAIT_SEC = 3 * 60; // 高 Gas 时每 3 分钟复查一次
+const HIGH_GAS_LOG_INTERVAL_MS = 15 * 60 * 1000; // 高 Gas 日志至少隔 15 分钟或波动 >=20% 才记一次，防刷屏
 const RECLAIM_SCAN_INTERVAL_MS = 10 * 60 * 1000;
 const CHAIN_REFRESH_INTERVAL_MS = 30 * 1000;
 
@@ -216,8 +218,8 @@ function parseArgs(argv) {
     maxTokens: DEFAULT_MAX_TOKENS,
     minFree: 1.2,
     starterMaxFee: 0.05,
-    normalMaxFee: 0.5,
-    reclaimMaxFee: 2.0,
+    normalMaxFee: 0.10,
+    reclaimMaxFee: 0.15,
     dryRun: false,
     snapshot: false, // 仅渲染一帧并退出（用于测试/查看）
   };
@@ -235,7 +237,8 @@ function parseArgs(argv) {
       opts.maxTokens = Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_TOKENS;
     } else if (a === "--min-free") opts.minFree = Number(argv[++i] || "1.2");
     else if (a === "--starter-max-fee") opts.starterMaxFee = Number(argv[++i] || "0.05");
-    else if (a === "--reclaim-max-fee") opts.reclaimMaxFee = Number(argv[++i] || "2.0");
+    else if (a === "--max-gas") opts.normalMaxFee = Number(argv[++i] || "0.10");
+    else if (a === "--reclaim-max-fee") opts.reclaimMaxFee = Number(argv[++i] || "0.15");
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--snapshot") {
       opts.dryRun = true;
@@ -250,8 +253,9 @@ function parseArgs(argv) {
   --spend-flop <FLOP>      固定单笔托管额（不填则贴底线锁 1 FLOP 或矿工最低托管，最大化 G_n/FLOP）
   --max-tokens <数>        单轮最大输出 token 数（默认 ${DEFAULT_MAX_TOKENS}，拉满实跑算力 G_n）
   --min-free <FLOP>        循环刷推理保留的最低余额（默认 1.2 FLOP）
+  --max-gas <FLOP>         常规推理基准 gas 上限（默认 0.10 FLOP，超限暂停防烧手续费）
   --starter-max-fee <FLOP> 首笔 1 FLOP 保护 gas 上限（默认 0.05 FLOP）
-  --reclaim-max-fee <FLOP> 卡单退款 gas 上限（默认 2.0 FLOP）
+  --reclaim-max-fee <FLOP> 卡单退款 gas 上限（默认 0.15 FLOP，等低峰再退防反薅）
   --rpc <wss://...>        默认官方 ${DEFAULT_RPC}（强制校验官方 Testnet genesis hash）
 
 界面快捷键：
@@ -742,6 +746,9 @@ class AutopilotDashboard {
     this.openChannelsSummary = { count: 0, escrowAtoms: 0n };
     this.lastMiner = null;
     this.cooldownMap = new Map();
+    this.minerFailCount = new Map();
+    this.lastHighGasLogAt = 0;
+    this.lastHighGasValue = 0;
     this.logs = [];
     this.altScreenActive = false;
     this.renderTimer = null;
@@ -1400,13 +1407,26 @@ class AutopilotDashboard {
 
     if (this.chain.probeFeeFlop !== null && this.chain.probeFeeFlop > feeLimit) {
       this.stage = "高 Gas 保护等待";
-      this.addLog(
-        "warn",
-        `🛡️ ${starterProtect ? "首笔 1 FLOP 保护" : "高 gas 保护"}：当前基准 gas=${formatFlop(this.chain.probeFeeAtoms)} FLOP > ${feeLimit}，暂停发单`
+      const curFee = this.chain.probeFeeFlop;
+      const now = Date.now();
+      const bigDelta =
+        this.lastHighGasValue > 0 && Math.abs(curFee - this.lastHighGasValue) / this.lastHighGasValue >= 0.2;
+      if (!this.lastHighGasLogAt || now - this.lastHighGasLogAt >= HIGH_GAS_LOG_INTERVAL_MS || bigDelta) {
+        this.lastHighGasLogAt = now;
+        this.lastHighGasValue = curFee;
+        this.addLog(
+          "warn",
+          `🛡️ ${starterProtect ? "首笔 1 FLOP 保护" : "高 gas 保护"}：当前基准 gas=${formatFlop(this.chain.probeFeeAtoms)} FLOP > ${feeLimit}，暂停发单（每 3 分钟复查）`
+        );
+      }
+      await this.waitSeconds(
+        HIGH_GAS_WAIT_SEC,
+        `基准 Gas ${formatFlop(this.chain.probeFeeAtoms)} > ${feeLimit} FLOP，等待低峰回落`
       );
-      await this.waitSeconds(60, "等待测试网 Gas 回落后自动恢复推理");
       return;
     }
+    this.lastHighGasLogAt = 0;
+    this.lastHighGasValue = 0;
 
     this.stage = "挑选矿工 (PICK)";
     this.stageDetail = starterProtect ? "首笔保护：筛选 waiting=0 且低托管矿工..." : "正在查询在线公网矿工...";
@@ -1514,6 +1534,7 @@ class AutopilotDashboard {
     if (settled) {
       this.state.stats.inferSettled += 1;
       this.forceNeedSpend = false;
+      this.minerFailCount.delete(picked.miner);
       saveState(this.state);
       const replyPreview = String(outJson.reply || "").replace(/\s+/g, " ").trim().slice(0, 36);
       const compTokens = outJson.completion_tokens ?? "?";
@@ -1539,7 +1560,10 @@ class AutopilotDashboard {
       await this.waitSeconds(15, "推理成功，15 秒后评估下一轮");
     } else {
       this.state.stats.inferFailed += 1;
-      this.cooldownMap.set(picked.miner, Date.now() + MINER_COOLDOWN_MS);
+      const failStreak = (this.minerFailCount.get(picked.miner) || 0) + 1;
+      this.minerFailCount.set(picked.miner, failStreak);
+      const coolMin = MINER_COOLDOWN_STEPS_MIN[Math.min(failStreak - 1, MINER_COOLDOWN_STEPS_MIN.length - 1)];
+      this.cooldownMap.set(picked.miner, Date.now() + coolMin * 60 * 1000);
       const stuckChannel = errJson?.channel || outJson?.channel || null;
       const recoveredIds = [];
       if (stuckChannel && /^0x[0-9a-fA-F]{64}$/.test(stuckChannel)) {
@@ -1558,12 +1582,14 @@ class AutopilotDashboard {
       }
       saveState(this.state);
       const trackedNote =
-        recoveredIds.length > 0 ? `（已自动锁定通道 ${recoveredIds[0].slice(0, 12)}... 到期自动退款）` : "";
-      this.addLog("warn", `推理未结算，矿工 ${shortAddr(picked.miner)} 冷却 45 分钟${trackedNote}`, {
+        recoveredIds.length > 0 ? `（已自动锁定通道 ${recoveredIds[0].slice(0, 12)}... 到期低 Gas 自动退款）` : "";
+      this.addLog("warn", `推理未结算，矿工 ${shortAddr(picked.miner)} 连败 ${failStreak} 次冷却 ${coolMin} 分钟${trackedNote}`, {
         event: "infer_failed",
         miner: picked.miner,
         endpoint: picked.endpoint,
         spendFlop: actualSpend,
+        failStreak,
+        cooldownMinutes: coolMin,
         channel: recoveredIds[0] || stuckChannel,
         code: errJson?.code || null,
         exitStatus: res.status,

@@ -75,8 +75,9 @@ caffeinate -i node ./flop-dashboard.mjs --keystore ./wallet.json
 node ./flop-dashboard.mjs --keystore ./wallet.json \
   --model auto \
   --min-free 1.2 \
+  --max-gas 0.10 \
   --starter-max-fee 0.05 \
-  --reclaim-max-fee 2.0 \
+  --reclaim-max-fee 0.15 \
   --rpc wss://testnet.flop.network
 ```
 > `--model auto`（默认）会依次检查 `qwen/qwen3-8b → 4b → 1.7b → 14b`，自动挑选最低托管且可用的在线矿工。

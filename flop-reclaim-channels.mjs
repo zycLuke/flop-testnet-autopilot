@@ -53,7 +53,7 @@ function parseArgs(argv) {
     keystore: process.env.FLOP_KEYSTORE || "",
     rpc: process.env.FLOP_RPC || DEFAULT_RPC,
     rpcTimeout: Number(process.env.FLOP_RPC_TIMEOUT_MS || "60000"),
-    maxFeeFlop: 2.0,
+    maxFeeFlop: 0.15,
     dryRun: false,
     channelIds: [],
   };
@@ -63,7 +63,7 @@ function parseArgs(argv) {
     if (a === "--keystore" || a === "-k") opts.keystore = argv[++i] || "";
     else if (a === "--rpc") opts.rpc = argv[++i] || DEFAULT_RPC;
     else if (a === "--rpc-timeout") opts.rpcTimeout = Number(argv[++i] || "60000");
-    else if (a === "--max-fee") opts.maxFeeFlop = Number(argv[++i] || "2.0");
+    else if (a === "--max-fee") opts.maxFeeFlop = Number(argv[++i] || "0.15");
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--help" || a === "-h") {
       console.log(`用法：
@@ -75,7 +75,7 @@ function parseArgs(argv) {
 
 常用选项：
   --dry-run               只查状态和实时手续费，不输密码、不提交交易
-  --max-fee <FLOP>        单笔退款手续费上限（默认 2.0 FLOP，超限自动跳过保护余额）
+  --max-fee <FLOP>        单笔退款手续费上限（默认 0.15 FLOP，超限自动跳过等低峰再退）
   --rpc <wss://...>       默认官方 ${DEFAULT_RPC}（始终校验官方 Testnet genesis hash）
   --rpc-timeout <ms>      RPC 超时毫秒数（默认 60000）`);
       process.exit(0);

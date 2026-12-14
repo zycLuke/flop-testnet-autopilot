@@ -73,7 +73,7 @@ function parseArgs(argv) {
     once: false,
     delaySeconds: 15,
     starterMaxFee: 0.05, // 余额 < 1.5 FLOP 时的首笔保护：链上实时基准 gas 必须 <= 0.05 FLOP
-    normalMaxFee: 0.5, // 余额充足时也防止测试网 gas 飙升到离谱（> 0.5 FLOP 暂停等待）
+    normalMaxFee: 0.10, // 余额充足时基准 gas > 0.10 FLOP 即暂停等待低峰，防止高拥堵期白烧手续费
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -490,9 +490,9 @@ async function main() {
     if (cur.probeFeeFlop !== null && cur.probeFeeFlop > feeLimit) {
       log(
         `🛡️ ${starterProtect ? "首笔 1 FLOP 保护" : "高 gas 保护"}触发：当前链上基准 gas 为 ${curFeeText}，高于上限 ${feeLimit} FLOP。` +
-          `为防烧光手续费，暂停发单，60 秒后重新检测...`
+          `为防烧光手续费，暂停发单，3 分钟后重新检测...`
       );
-      await sleep(60);
+      await sleep(180);
       continue;
     }
 
