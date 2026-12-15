@@ -858,6 +858,7 @@ class AutopilotDashboard {
       `可用余额 : ${freeStr}`,
       `Agent凭证: ${voucherStr}`,
       `区块/Gas : ${C.cyan}${blockStr}${C.reset} │ ${gasStr}`,
+      `Gas 上限 : ${C.dim}推理 <= ${this.opts.normalMaxFee} │ 退款 <= ${this.opts.reclaimMaxFee}${C.reset}`,
       `卡单通道 : ${stuckStr}`,
       `RPC 节点 : ${C.dim}${this.opts.rpc.replace(/^wss:\/\//, "")}${C.reset}`,
     ];
@@ -883,11 +884,21 @@ class AutopilotDashboard {
       ? `${C.cyan}${shortAddr(this.lastMiner.miner)}${C.reset} ${C.dim}(min ${this.lastMiner.min_escrow_flop ?? "?"} / w=${this.lastMiner.waiting ?? "?"})${C.reset}`
       : `${C.dim}尚未抽取${C.reset}`;
 
+    let nextClaimStr = `${C.brightGreen}已就绪（冷却已过）${C.reset}`;
+    if (this.forceNeedSpend) {
+      nextClaimStr = `${C.brightYellow}需先推理消费 (>=0.5 FLOP)${C.reset}`;
+    } else if (this.state.nextClaimAt > now) {
+      const dt = new Date(this.state.nextClaimAt);
+      const mdhm = `${String(dt.getMonth() + 1).padStart(2, "0")}/${String(dt.getDate()).padStart(2, "0")} ${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+      nextClaimStr = `${C.cyan}${mdhm}${C.reset} ${C.dim}(余 ${formatClock(this.state.nextClaimAt - now)})${C.reset}`;
+    }
+
     const rightLines = [
       `当前阶段 : ${C.bold}${C.white}${this.stage}${C.reset}`,
       `阶段说明 : ${C.dim}${this.stageDetail}${C.reset}`,
       countdownLine,
       barLine,
+      `下次领水 : ${nextClaimStr}`,
       `领水Nonce: ${nonceStr}`,
       `最近矿工 : ${minerStr}`,
     ];
