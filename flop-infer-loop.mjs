@@ -73,7 +73,7 @@ function parseArgs(argv) {
     once: false,
     delaySeconds: 15,
     starterMaxFee: 0.05, // 余额 < 1.5 FLOP 时的首笔保护：链上实时基准 gas 必须 <= 0.05 FLOP
-    normalMaxFee: 0.10, // 余额充足时基准 gas > 0.10 FLOP 即暂停等待低峰，防止高拥堵期白烧手续费
+    normalMaxFee: 0.60, // 余额充足时基准 gas > 0.60 FLOP（约 44x，接近官方 50x 硬上限）即暂停等待
   };
 
   for (let i = 0; i < argv.length; i++) {

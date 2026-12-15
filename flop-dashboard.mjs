@@ -218,7 +218,7 @@ function parseArgs(argv) {
     maxTokens: DEFAULT_MAX_TOKENS,
     minFree: 1.2,
     starterMaxFee: 0.05,
-    normalMaxFee: 0.10,
+    normalMaxFee: 0.60,
     reclaimMaxFee: 0.15,
     dryRun: false,
     snapshot: false, // 仅渲染一帧并退出（用于测试/查看）
@@ -237,7 +237,7 @@ function parseArgs(argv) {
       opts.maxTokens = Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_TOKENS;
     } else if (a === "--min-free") opts.minFree = Number(argv[++i] || "1.2");
     else if (a === "--starter-max-fee") opts.starterMaxFee = Number(argv[++i] || "0.05");
-    else if (a === "--max-gas") opts.normalMaxFee = Number(argv[++i] || "0.10");
+    else if (a === "--max-gas") opts.normalMaxFee = Number(argv[++i] || "0.60");
     else if (a === "--reclaim-max-fee") opts.reclaimMaxFee = Number(argv[++i] || "0.15");
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--snapshot") {
@@ -253,7 +253,7 @@ function parseArgs(argv) {
   --spend-flop <FLOP>      固定单笔托管额（不填则贴底线锁 1 FLOP 或矿工最低托管，最大化 G_n/FLOP）
   --max-tokens <数>        单轮最大输出 token 数（默认 ${DEFAULT_MAX_TOKENS}，拉满实跑算力 G_n）
   --min-free <FLOP>        循环刷推理保留的最低余额（默认 1.2 FLOP）
-  --max-gas <FLOP>         常规推理基准 gas 上限（默认 0.10 FLOP，超限暂停防烧手续费）
+  --max-gas <FLOP>         常规推理基准 gas 上限（默认 0.60 FLOP ≈ 44x，贴近官方 50x 硬上限抢窗口）
   --starter-max-fee <FLOP> 首笔 1 FLOP 保护 gas 上限（默认 0.05 FLOP）
   --reclaim-max-fee <FLOP> 卡单退款 gas 上限（默认 0.15 FLOP，等低峰再退防反薅）
   --rpc <wss://...>        默认官方 ${DEFAULT_RPC}（强制校验官方 Testnet genesis hash）

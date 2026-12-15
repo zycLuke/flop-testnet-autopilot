@@ -75,7 +75,7 @@ caffeinate -i node ./flop-dashboard.mjs --keystore ./wallet.json
 node ./flop-dashboard.mjs --keystore ./wallet.json \
   --model auto \
   --min-free 1.2 \
-  --max-gas 0.10 \
+  --max-gas 0.60 \
   --starter-max-fee 0.05 \
   --reclaim-max-fee 0.15 \
   --rpc wss://testnet.flop.network
