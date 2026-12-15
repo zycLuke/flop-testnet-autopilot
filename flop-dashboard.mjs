@@ -53,6 +53,8 @@ const RATE_LIMIT_WAIT_SEC = 20 * 60;
 const RECONCILE_WAIT_SEC = 3 * 60;
 const MINER_COOLDOWN_STEPS_MIN = [45, 120, 360]; // 连续失败矿工指数冷却：45分钟 -> 2小时 -> 6小时
 const HIGH_GAS_WAIT_SEC = 3 * 60; // 高 Gas 时每 3 分钟复查一次
+const CLI_MAX_FEE_MULTIPLIER = 50; // 官方 @flop-labs/cli 内置 50x 硬上限（runtime >= 1014049）
+const CLI_CEILING_WAIT_SEC = 30; // 已低于用户 Gas 上限、仅差一点点跌破官方 50x 时，每 30 秒快速抢窗口
 const HIGH_GAS_LOG_INTERVAL_MS = 15 * 60 * 1000; // 高 Gas 日志至少隔 15 分钟或波动 >=20% 才记一次，防刷屏
 const RECLAIM_SCAN_INTERVAL_MS = 10 * 60 * 1000;
 const CHAIN_REFRESH_INTERVAL_MS = 30 * 1000;
@@ -218,7 +220,7 @@ function parseArgs(argv) {
     maxTokens: DEFAULT_MAX_TOKENS,
     minFree: 1.2,
     starterMaxFee: 0.05,
-    normalMaxFee: 0.60,
+    normalMaxFee: 0.7,
     reclaimMaxFee: 0.15,
     dryRun: false,
     snapshot: false, // 仅渲染一帧并退出（用于测试/查看）
@@ -237,7 +239,7 @@ function parseArgs(argv) {
       opts.maxTokens = Number.isFinite(n) && n > 0 ? n : DEFAULT_MAX_TOKENS;
     } else if (a === "--min-free") opts.minFree = Number(argv[++i] || "1.2");
     else if (a === "--starter-max-fee") opts.starterMaxFee = Number(argv[++i] || "0.05");
-    else if (a === "--max-gas") opts.normalMaxFee = Number(argv[++i] || "0.60");
+    else if (a === "--max-gas") opts.normalMaxFee = Number(argv[++i] || "0.7");
     else if (a === "--reclaim-max-fee") opts.reclaimMaxFee = Number(argv[++i] || "0.15");
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--snapshot") {
@@ -253,7 +255,7 @@ function parseArgs(argv) {
   --spend-flop <FLOP>      固定单笔托管额（不填则贴底线锁 1 FLOP 或矿工最低托管，最大化 G_n/FLOP）
   --max-tokens <数>        单轮最大输出 token 数（默认 ${DEFAULT_MAX_TOKENS}，拉满实跑算力 G_n）
   --min-free <FLOP>        循环刷推理保留的最低余额（默认 1.2 FLOP）
-  --max-gas <FLOP>         常规推理基准 gas 上限（默认 0.60 FLOP ≈ 44x，贴近官方 50x 硬上限抢窗口）
+  --max-gas <FLOP>         常规推理基准 gas 上限（默认 0.7 FLOP，同时遵循官方 CLI 50x 硬上限）
   --starter-max-fee <FLOP> 首笔 1 FLOP 保护 gas 上限（默认 0.05 FLOP）
   --reclaim-max-fee <FLOP> 卡单退款 gas 上限（默认 0.15 FLOP，等低峰再退防反薅）
   --rpc <wss://...>        默认官方 ${DEFAULT_RPC}（强制校验官方 Testnet genesis hash）
@@ -491,6 +493,16 @@ async function queryChainStatus(rpcUrl, rpcTimeout, address) {
       probeFeeAtoms = null;
     }
 
+    let feeMultiplier = null;
+    try {
+      const rawMult = await api.query.transactionPayment.nextFeeMultiplier();
+      if (rawMult != null) {
+        feeMultiplier = Number(BigInt(rawMult.toString())) / 1e18;
+      }
+    } catch {
+      feeMultiplier = null;
+    }
+
     const header = await api.rpc.chain.getHeader();
     return {
       bestBlock: header.number.toNumber(),
@@ -500,6 +512,7 @@ async function queryChainStatus(rpcUrl, rpcTimeout, address) {
       voucherFlop: flopToNumber(voucherAtoms),
       probeFeeAtoms,
       probeFeeFlop: probeFeeAtoms === null ? null : flopToNumber(probeFeeAtoms),
+      feeMultiplier,
       updatedAt: Date.now(),
     };
   } finally {
@@ -739,6 +752,7 @@ class AutopilotDashboard {
       voucherFlop: 0,
       probeFeeAtoms: null,
       probeFeeFlop: null,
+      feeMultiplier: null,
       updatedAt: 0,
       error: "",
     };
@@ -835,18 +849,21 @@ class AutopilotDashboard {
       this.chain.voucherAtoms === null
         ? `${C.gray}读取中...${C.reset}`
         : `${C.bold}${C.brightCyan}${formatFlop(this.chain.voucherAtoms)}${C.reset}`;
+    const overCliCap = this.chain.feeMultiplier !== null && this.chain.feeMultiplier > CLI_MAX_FEE_MULTIPLIER;
     const gasColor =
       this.chain.probeFeeFlop === null
         ? C.gray
-        : this.chain.probeFeeFlop <= this.opts.starterMaxFee
+        : this.chain.probeFeeFlop <= this.opts.starterMaxFee && !overCliCap
           ? C.brightGreen
-          : this.chain.probeFeeFlop <= this.opts.normalMaxFee
+          : this.chain.probeFeeFlop <= this.opts.normalMaxFee && !overCliCap
             ? C.brightYellow
             : C.brightRed;
+    const multNote =
+      this.chain.feeMultiplier !== null ? ` ${C.dim}(${this.chain.feeMultiplier.toFixed(1)}x)${C.reset}` : "";
     const gasStr =
       this.chain.probeFeeAtoms === null
         ? `${C.gray}--${C.reset}`
-        : `${gasColor}${formatFlop(this.chain.probeFeeAtoms)} FLOP${C.reset}`;
+        : `${gasColor}${formatFlop(this.chain.probeFeeAtoms)} FLOP${C.reset}${multNote}`;
     const blockStr = this.chain.bestBlock ? `#${this.chain.bestBlock}` : "--";
     const stuckStr =
       this.openChannelsSummary.count > 0
@@ -858,7 +875,7 @@ class AutopilotDashboard {
       `可用余额 : ${freeStr}`,
       `Agent凭证: ${voucherStr}`,
       `区块/Gas : ${C.cyan}${blockStr}${C.reset} │ ${gasStr}`,
-      `Gas 上限 : ${C.dim}推理 <= ${this.opts.normalMaxFee} │ 退款 <= ${this.opts.reclaimMaxFee}${C.reset}`,
+      `Gas 上限 : ${C.dim}推理 <= ${this.opts.normalMaxFee} (CLI≤50x) │ 退款 <= ${this.opts.reclaimMaxFee}${C.reset}`,
       `卡单通道 : ${stuckStr}`,
       `RPC 节点 : ${C.dim}${this.opts.rpc.replace(/^wss:\/\//, "")}${C.reset}`,
     ];
@@ -1012,9 +1029,10 @@ class AutopilotDashboard {
       }
 
       if (!silent) {
+        const multTxt = data.feeMultiplier !== null ? ` (${data.feeMultiplier.toFixed(1)}x)` : "";
         this.addLog(
           "info",
-          `链上刷新完成：余额 ${formatFlop(data.freeAtoms)} FLOP | Voucher ${formatFlop(data.voucherAtoms)} | Gas ${formatFlop(data.probeFeeAtoms)} FLOP`
+          `链上刷新完成：余额 ${formatFlop(data.freeAtoms)} FLOP | Voucher ${formatFlop(data.voucherAtoms)} | Gas ${formatFlop(data.probeFeeAtoms)} FLOP${multTxt}`
         );
       } else {
         this.render();
@@ -1428,34 +1446,56 @@ class AutopilotDashboard {
     const starterProtect = plan.starterProtect || this.chain.freeFlop < 1.5;
     const feeLimit = starterProtect ? this.opts.starterMaxFee : this.opts.normalMaxFee;
 
-    if (this.chain.probeFeeFlop !== null && this.chain.probeFeeFlop > feeLimit) {
+    const overUserGas = this.chain.probeFeeFlop !== null && this.chain.probeFeeFlop > feeLimit;
+    const overCliCap = this.chain.feeMultiplier !== null && this.chain.feeMultiplier > CLI_MAX_FEE_MULTIPLIER;
+
+    if (overUserGas || overCliCap) {
       // 高 Gas 暂停推理期间，领水不需要付 Gas！若 24h 冷却已过（或有待对账 nonce），趁机顺手先把今日水龙头领了，不白白浪费每日额度！
       if ((Date.now() >= this.state.nextClaimAt || this.state.pendingNonce) && !this.forceNeedSpend) {
+        const reasonTxt = overUserGas
+          ? `${formatFlop(this.chain.probeFeeAtoms)} > ${feeLimit}`
+          : `${this.chain.feeMultiplier.toFixed(1)}x > 50x`;
         this.addLog(
           "info",
-          `高 Gas 暂停推理中（${formatFlop(this.chain.probeFeeAtoms)} > ${feeLimit}），顺手检查/领取水龙头（领水免 Gas）...`
+          `高 Gas 暂停推理中（${reasonTxt}），顺手检查/领取水龙头（领水免 Gas）...`
         );
         await this.runFaucetStep();
         return;
       }
 
-      this.stage = "高 Gas 保护等待";
-      const curFee = this.chain.probeFeeFlop;
+      const cliCapOnly = !overUserGas && overCliCap;
+      this.stage = cliCapOnly ? "等待跌破 CLI 50x" : "高 Gas 保护等待";
+      const curFee = this.chain.probeFeeFlop ?? 0;
       const now = Date.now();
       const bigDelta =
         this.lastHighGasValue > 0 && Math.abs(curFee - this.lastHighGasValue) / this.lastHighGasValue >= 0.2;
       if (!this.lastHighGasLogAt || now - this.lastHighGasLogAt >= HIGH_GAS_LOG_INTERVAL_MS || bigDelta) {
         this.lastHighGasLogAt = now;
         this.lastHighGasValue = curFee;
-        this.addLog(
-          "warn",
-          `🛡️ ${starterProtect ? "首笔 1 FLOP 保护" : "高 gas 保护"}：当前基准 gas=${formatFlop(this.chain.probeFeeAtoms)} FLOP > ${feeLimit}，暂停发单（每 3 分钟复查）`
+        if (cliCapOnly) {
+          this.addLog(
+            "warn",
+            `🛡️ 官方 CLI 50x 保护：当前费率 ${this.chain.feeMultiplier.toFixed(1)}x > 50x（Gas ${formatFlop(this.chain.probeFeeAtoms)} <= ${feeLimit}），每 30 秒复查，跌破 50x 立即发单`
+          );
+        } else {
+          const multTxt = this.chain.feeMultiplier !== null ? ` (${this.chain.feeMultiplier.toFixed(1)}x)` : "";
+          this.addLog(
+            "warn",
+            `🛡️ ${starterProtect ? "首笔 1 FLOP 保护" : "高 gas 保护"}：当前基准 gas=${formatFlop(this.chain.probeFeeAtoms)} FLOP${multTxt} > ${feeLimit}，暂停发单（每 3 分钟复查）`
+          );
+        }
+      }
+      if (cliCapOnly) {
+        await this.waitSeconds(
+          CLI_CEILING_WAIT_SEC,
+          `费率 ${this.chain.feeMultiplier.toFixed(1)}x > 官方 CLI 50x，30 秒后复查抢窗口`
+        );
+      } else {
+        await this.waitSeconds(
+          HIGH_GAS_WAIT_SEC,
+          `基准 Gas ${formatFlop(this.chain.probeFeeAtoms)} > ${feeLimit} FLOP，等待低峰回落`
         );
       }
-      await this.waitSeconds(
-        HIGH_GAS_WAIT_SEC,
-        `基准 Gas ${formatFlop(this.chain.probeFeeAtoms)} > ${feeLimit} FLOP，等待低峰回落`
-      );
       return;
     }
     this.lastHighGasLogAt = 0;
@@ -1558,6 +1598,17 @@ class AutopilotDashboard {
     if (/unable to decode|bad password|passphrase|invalid keystore/i.test(rawMsg)) {
       this.addLog("err", "钱包密码错误，自动暂停！");
       this.paused = true;
+      return;
+    }
+
+    if (errJson?.code === "FEE_MULTIPLIER_EXCEEDED" || /FEE_MULTIPLIER_EXCEEDED|exceeds ceiling/i.test(rawMsg)) {
+      this.addLog("warn", "官方 CLI 50x 费率保护拦下（未开通道、不扣费），30 秒后复查重试", {
+        event: "infer_fee_ceiling",
+        miner: picked.miner,
+        code: errJson?.code || "FEE_MULTIPLIER_EXCEEDED",
+      });
+      await this.refreshChain(true);
+      await this.waitSeconds(CLI_CEILING_WAIT_SEC, "等待链上费率跌破官方 CLI 50x 上限");
       return;
     }
 
