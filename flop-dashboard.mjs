@@ -53,6 +53,8 @@ const RATE_LIMIT_WAIT_SEC = 20 * 60;
 const RECONCILE_WAIT_SEC = 3 * 60;
 const MINER_COOLDOWN_STEPS_MIN = [45, 120, 360]; // 连续失败矿工指数冷却：45分钟 -> 2小时 -> 6小时
 const HIGH_GAS_WAIT_SEC = 3 * 60; // 高 Gas 时每 3 分钟复查一次
+const HIGH_GAS_SPEND_THRESHOLD = 0.15; // 基准 Gas > 0.15 FLOP 时，自动提高单笔托管额以摊薄手续费占比
+const HIGH_GAS_SPEND_FLOP = 5.0; // 高 Gas 期默认单笔托管 5 FLOP（开通道约 0.56 FLOP，手续费占比降到 ~11%，同时放大 2x 补领）
 const CLI_MAX_FEE_MULTIPLIER = 50; // 官方 @flop-labs/cli 内置 50x 硬上限（runtime >= 1014049）
 const CLI_CEILING_WAIT_SEC = 30; // 已低于用户 Gas 上限、仅差一点点跌破官方 50x 时，每 30 秒快速抢窗口
 const HIGH_GAS_LOG_INTERVAL_MS = 15 * 60 * 1000; // 高 Gas 日志至少隔 15 分钟或波动 >=20% 才记一次，防刷屏
@@ -216,7 +218,7 @@ function parseArgs(argv) {
     rpcTimeout: Number(process.env.FLOP_RPC_TIMEOUT_MS || "60000"),
     model: DEFAULT_MODEL,
     pickerBase: DEFAULT_PICKER_BASE,
-    spendFlop: null, // null = 贴底线最省币模式（优先 1 FLOP 配 4b，或按矿工最低托管锁，避免大锁仓小算力亏 Voucher）
+    spendFlop: null, // null = 智能自适应（低 Gas <=0.15 用 1 FLOP 刷满 G_n；高 Gas >0.15 自动升至 5 FLOP 摊薄手续费）
     maxTokens: DEFAULT_MAX_TOKENS,
     minFree: 1.2,
     starterMaxFee: 0.05,
@@ -252,7 +254,7 @@ function parseArgs(argv) {
 选项：
   --dry-run                只读预览图形化面板，不输密码、不发任何交易
   --model <模型>           推理模型（默认 ${DEFAULT_MODEL}：按每 FLOP 最高 G_n 优选 4b/14b/8b/1.7b）
-  --spend-flop <FLOP>      固定单笔托管额（不填则贴底线锁 1 FLOP 或矿工最低托管，最大化 G_n/FLOP）
+  --spend-flop <FLOP>      固定单笔托管额（默认自适应：低 Gas 用 1 FLOP，高 Gas >0.15 自动升至 5 FLOP 摊薄 Gas）
   --max-tokens <数>        单轮最大输出 token 数（默认 ${DEFAULT_MAX_TOKENS}，拉满实跑算力 G_n）
   --min-free <FLOP>        循环刷推理保留的最低余额（默认 1.2 FLOP）
   --max-gas <FLOP>         常规推理基准 gas 上限（默认 0.7 FLOP，同时遵循官方 CLI 50x 硬上限）
@@ -1424,15 +1426,25 @@ class AutopilotDashboard {
   }
 
   decideSpendAmount(freeFlop) {
+    // 预留开通道所需的实时网络费缓冲（约为 timeout 基准费的 1.35 倍，至少 0.15 FLOP），避免 FundsUnavailable
+    const gasBuffer = Math.max(0.15, (this.chain.probeFeeFlop || 0) * 1.35);
+
     if (this.opts.spendFlop !== null && Number.isFinite(this.opts.spendFlop) && this.opts.spendFlop > 0) {
-      if (freeFlop >= this.opts.minFree + this.opts.spendFlop) {
+      if (freeFlop >= this.opts.minFree + gasBuffer + this.opts.spendFlop) {
         return { spend: this.opts.spendFlop, starterProtect: false };
       }
       return { spend: 0, starterProtect: false };
     }
-    const available = Math.floor((freeFlop - this.opts.minFree) * 10) / 10;
-    if (available >= 1.0) {
-      // 新规 min(锁仓, 实跑 G_n × 固定价)：按 1.0 FLOP 贴矿工最低门槛锁，配 1024-token 长推理最大化每 FLOP 算力产出
+
+    const spendable = Math.floor((freeFlop - this.opts.minFree - gasBuffer) * 10) / 10;
+    if (spendable >= 1.0) {
+      const highGasMode = this.chain.probeFeeFlop !== null && this.chain.probeFeeFlop > HIGH_GAS_SPEND_THRESHOLD;
+      if (highGasMode) {
+        // 高 Gas 期自动提高单笔托管到 5 FLOP（余额不足 5 时用尽可用额度），大幅摊薄手续费占比并做大下次 2x 领水
+        const target = Math.floor(Math.min(HIGH_GAS_SPEND_FLOP, spendable) * 10) / 10;
+        return { spend: Math.max(1.0, target), starterProtect: false };
+      }
+      // 低 Gas 期贴底线 1.0 FLOP + 1024-token 长推理，最大化每 FLOP 的真实算力 G_n 产出
       return { spend: 1.0, starterProtect: false };
     }
     // 首笔 1 FLOP 破冰保护仅在全新零 Voucher 钱包或服务端明确报 agent_spend_missing 时触发，避免老钱包误穿 1.2 FLOP 底线
@@ -1506,10 +1518,11 @@ class AutopilotDashboard {
     this.busyAction = true;
     this.render();
 
-    // 余额充足时，若所有模型都涨价，也允许自动兜底接 <= 4 FLOP 的矿工（始终守住 minFree + 0.15 底线）
+    // 余额充足时，若所有模型都涨价，也允许自动兜底接 <= max(4, plan.spend) FLOP 的矿工（始终守住 minFree + gasBuffer 底线）
+    const gasBuffer = Math.max(0.15, (this.chain.probeFeeFlop || 0) * 1.35);
     const maxSafeSpend = starterProtect
       ? Math.min(1.0, Math.max(0.8, this.chain.freeFlop - 0.15))
-      : Math.min(4.0, Math.max(1.0, this.chain.freeFlop - this.opts.minFree - 0.15));
+      : Math.min(Math.max(4.0, plan.spend), Math.max(1.0, this.chain.freeFlop - this.opts.minFree - gasBuffer));
 
     let picked;
     try {
